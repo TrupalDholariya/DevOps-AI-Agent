@@ -1,0 +1,26 @@
+groups:
+  - name: shopkart
+    rules:
+      - alert: ServiceDown
+        expr: up{job="shopkart"} == 0
+        for: 15s
+      - alert: DatabaseConnectionFailure
+        expr: shopkart_db_up == 0
+        for: 15s
+      - alert: HighMemoryUsage
+        expr: shopkart_memory_ratio > 0.8
+        for: 15s
+      - alert: RepeatedRestarts
+        expr: changes(shopkart_start_seconds[2m]) >= 3
+      - alert: HighErrorRate
+        expr: |
+          sum by (instance, route) (increase(shopkart_http_requests_total{status=~"5.."}[30s]))
+          / sum by (instance, route) (increase(shopkart_http_requests_total[30s])) > 0.1
+          and sum by (instance, route) (increase(shopkart_http_requests_total[30s])) >= 4
+        for: 30s
+      - alert: HighLatency
+        expr: |
+          histogram_quantile(0.95, sum by (instance, route, le)
+            (rate(shopkart_http_request_duration_seconds_bucket[30s]))) > 2
+          and sum by (instance, route) (increase(shopkart_http_request_duration_seconds_count[30s])) >= 4
+        for: 30s

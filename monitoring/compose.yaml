@@ -1,0 +1,25 @@
+name: shopkart-monitoring
+services:
+  prometheus:
+    image: prom/prometheus:v3.13.7
+    mem_limit: 384m
+    ports: ["127.0.0.1:9090:9090"]
+    volumes: ["./prometheus:/etc/prometheus:ro"]
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=6h"]
+    networks: [default, shop]
+  alertmanager:
+    image: prom/alertmanager:v0.35.1
+    mem_limit: 128m
+    ports: ["127.0.0.1:9093:9093"]
+    volumes: ["./alertmanager:/etc/alertmanager:ro"]
+    command: ["--config.file=/etc/alertmanager/alertmanager.yml", "--cluster.listen-address="]
+  receiver:
+    image: shopkart-payment:v1
+    mem_limit: 128m
+    read_only: true
+    volumes: ["./receiver:/srv/receiver:ro"]
+    command: ["python", "-m", "uvicorn", "receiver.main:app", "--host", "0.0.0.0", "--no-access-log"]
+networks:
+  shop:
+    external: true
+    name: shopkart-local_default

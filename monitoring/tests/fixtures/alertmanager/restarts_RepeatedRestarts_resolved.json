@@ -1,0 +1,39 @@
+{
+  "receiver": "local",
+  "status": "resolved",
+  "alerts": [
+    {
+      "status": "resolved",
+      "labels": {
+        "alertname": "RepeatedRestarts",
+        "container": "demo-container",
+        "instance": "api:8000",
+        "job": "shopkart"
+      },
+      "annotations": {},
+      "startsAt": "2026-12-29T07:07:47.317Z",
+      "endsAt": "2026-12-29T07:09:25.317Z",
+      "generatorURL": "http://prometheus:9090/graph?g0.expr=changes%28shopkart_start_seconds%5B2m%5D%29+%3E%3D+3&g0.tab=1",
+      "fingerprint": "a11d903ea9ff826a"
+    }
+  ],
+  "notification_reason": "all alerts resolved",
+  "groupLabels": {
+    "alertname": "RepeatedRestarts",
+    "container": "demo-container",
+    "instance": "api:8000",
+    "job": "shopkart"
+  },
+  "commonLabels": {
+    "alertname": "RepeatedRestarts",
+    "container": "demo-container",
+    "instance": "api:8000",
+    "job": "shopkart"
+  },
+  "commonAnnotations": {},
+  "routeLabels": {},
+  "externalURL": "http://alertmanager:9093",
+  "version": "4",
+  "groupKey": "{}:{alertname=\"RepeatedRestarts\", container=\"demo-container\", instance=\"api:8000\", job=\"shopkart\"}",
+  "truncatedAlerts": 0
+}

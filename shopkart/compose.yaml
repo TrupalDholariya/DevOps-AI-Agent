@@ -1,0 +1,46 @@
+name: shopkart-local
+x-health: &health
+  interval: 2s
+  timeout: 4s
+  retries: 10
+services:
+  db:
+    image: postgres:16-alpine
+    mem_limit: 512m
+    environment:
+      POSTGRES_DB: shop
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${ADMIN_PASSWORD:?Run scripts/build.ps1}
+      APP_PASSWORD: ${DB_PASSWORD:?Run scripts/build.ps1}
+    volumes: ["data:/var/lib/postgresql/data", "./init.sql:/docker-entrypoint-initdb.d/init.sql:ro"]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "shop", "-h", "127.0.0.1"]
+  payment:
+    image: shopkart-payment:v1
+    mem_limit: 128m
+    environment:
+      SHOPKART_LOCAL: "1"
+      PAYMENT_FAILURE: "${SK_PAYMENT:-0}"
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/health/live')"]
+  api:
+    image: shopkart:${SK_VERSION:-v1}
+    ports: ["127.0.0.1:8001:8000"]
+    mem_limit: 256m
+    memswap_limit: 256m
+    environment:
+      SHOPKART_LOCAL: "1"
+      DB_PASSWORD: ${DB_PASSWORD:?Run scripts/build.ps1}
+      SHIPPING_REGION: "${SK_REGION:-US}"
+      SEARCH_DELAY: "${SK_DELAY:-0}"
+      REPORT_MEMORY: "${SK_MEMORY:-0}"
+    depends_on:
+      db: {condition: service_healthy}
+      payment: {condition: service_healthy}
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/health/ready')"]
+volumes:
+  data:

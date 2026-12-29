@@ -18,3 +18,198 @@ A live GET to http://127.0.0.1:8000/health returned 200 and
 
 Health covers API responsiveness only. No database, Docker, incident workflow,
 model integration or running demo application yet.
+
+## Milestone 2 — ShopKart
+
+Built a separate FastAPI store, fake payment service and PostgreSQL 16
+database with Alembic migrations. The local Compose project publishes only
+127.0.0.1:8001. Request logs carry a UUID shared with the payment service.
+Images shopkart:v1 and shopkart:v2 support release rollback.
+
+Follow the [Windows setup and fault guide](../shopkart/README.md).
+From shopkart run `.\scripts\build.ps1`, `docker compose up -d --wait`,
+`.\.venv\Scripts\python -m pytest -q` and `.\scripts\verify.ps1`.
+Use `.\scripts\fault.ps1 reset all` after an interrupted demonstration.
+
+Two full Docker cycles passed. Both returned 500 for v2 product details,
+503 for the offline database, 500 for invalid shipping configuration and
+502 for failed payment. Search took 5.03 seconds and recovered to 0.01 seconds
+in both cycles. The API became unreachable for both process faults. Docker
+reported OOMKilled false for the crash and true for memory exhaustion.
+Every reset returned HTTP 200 on the affected route. The cart survived the
+database restart and failed checkout. All three services finished healthy on v1.
+
+ShopKart Pytest reported 7 passed and one FastAPI telemetry warning in 5.12s.
+Agent Pytest reported 5 passed and two deprecation warnings in 2.78s.
+ShopKart pip check found no broken requirements. One healthy Docker sample
+showed API 55.58 MiB, database 22.72 MiB and payment 41.72 MiB, excluding
+Docker Desktop overhead.
+
+Limits include Windows Docker Desktop, one fault at a time, no authentication,
+and local fake transactions only. Memory testing needs cgroup v2. Database
+failure took about eight seconds to surface. Tests leave demo data in the
+persistent volume. No agent remediation or monitoring integration yet.
+
+## Milestone 3 — Monitoring (complete)
+
+### Finished
+
+Added ShopKart metrics, Prometheus, six symptom-based rules, Alertmanager,
+a log-only webhook receiver, demo traffic and a Docker verification script.
+See the [monitoring guide](../monitoring/README.md) for setup and commands.
+Memory uses Linux cgroup v2. Restart detection counts observed process starts
+within the same container and can miss restarts between scrapes.
+
+All seven Milestone 2 scenarios reached firing and recovery in Docker.
+The verifier advanced to the separate restart scenario after the memory
+reset. The fault state file was empty (`{}`) at the pause. Sixteen JSON
+files captured eight firing/resolved pairs.
+
+| Fault | Captured alert | Observation |
+| --- | --- | --- |
+| Bad release | HighErrorRate | Product details returned 500 then 200 |
+| Configuration | HighErrorRate | Shipping returned 500 then 200 |
+| Payment | HighErrorRate | Checkout returned 502 then 200 |
+| Latency | HighLatency | Search took 5.05 s then 0.02 s |
+| Database | DatabaseConnectionFailure | Cart returned 503 then 200 |
+| Crash | ServiceDown | API exited without an out-of-memory kill and recovered |
+| Memory | HighMemoryUsage and ServiceDown | Docker confirmed an out-of-memory kill after 26.27 s |
+
+The memory alert can clear when the process dies. ServiceDown tracks the
+remaining outage until reset. Prometheus and Alertmanager configuration
+checks and the Prometheus rule tests passed. Agent Pytest passed 5 tests
+with 2 warnings. The two new ShopKart metrics tests passed with 2 warnings.
+ShopKart pip check passed. One Docker sample measured 30.35 MiB for Prometheus,
+13.24 MiB for Alertmanager and 31.56 MiB for the receiver.
+
+### Restart verification and final checks
+
+After the initial interruption, running `.\monitoring\scripts\verify.ps1 restarts`
+separately confirmed RepeatedRestarts fired after three API restarts and
+resolved when the two-minute window expired. The verifier exited successfully.
+All 18 fixtures now use normalized Docker names. The seven original scenarios
+and the restart check completed across two runs.
+
+Full ShopKart Pytest passed 9 tests in 2.62 s. Monitoring Pytest passed 2
+tests in 1.34 s including all nine fixture pairs. Each suite reported two
+deprecation warnings involving FastAPI telemetry and Starlette TestClient.
+Both targets stayed healthy with no pending or firing alerts in 31 checks
+over 62 seconds after traffic stopped. This was a short idle baseline.
+Reviewed the changes and ran git diff --check with only line-ending warnings.
+The local stacks remain running. No commit was made.
+
+## Milestone 4 — Alert intake
+
+Added a separate PostgreSQL 16 server and volume, restricted intake role,
+SQLAlchemy models and Alembic revision 0001 for incidents, alerts, jobs
+and audit events. The authenticated FastAPI endpoint validates before
+writing. A PostgreSQL unique constraint on fingerprint and starts_at and
+an atomic insert or update serialize concurrent deliveries. One transaction
+covers the group, jobs and audit records. Resolution cancels pending work.
+
+From the root with ShopKart and monitoring running, use PowerShell.
+
+```powershell
+.\scripts\setup.ps1
+docker compose up -d --build --wait intake
+docker compose -f monitoring/compose.yaml -f monitoring/intake.yaml up -d
+docker compose run --rm tests
+docker compose stop test-db
+.\shopkart\.venv\Scripts\python -u monitoring/scripts/verify_intake.py
+```
+
+Agent 12 passed in 1.35 s including 20 concurrent requests, three serial
+deliveries, rollback, authentication, malformed requests, grouped alerts,
+resolution, recurrence and all 18 captured payloads. ShopKart 9 passed in
+2.11 s and monitoring 2 passed. Each suite emitted two deprecation warnings
+for FastAPI telemetry and Starlette TestClient. Agent pip check, Alembic
+upgrade and schema comparison, Prometheus configuration and rule tests,
+and Alertmanager configuration validation passed. Reviewed changes and
+ran git diff --check with only Windows line-ending warnings.
+
+The first live run exposed missing permission to return the audit timestamp.
+Transactions rolled back and Alertmanager retried. Disabled fetching that
+default and switched integration tests to the restricted role. After retry,
+incident 64 and job 1 resolved and cancelled respectively. A fresh run
+returned 502 at checkout and created exactly one additional alert, incident
+65 and job 2. Two authenticated replays took 35.6 and 9.8 ms locally.
+Checkout returned 200 after reset. Both targets were healthy with no alerts.
+Four audit entries recorded opening, two duplicates and resolution. The
+incident closed and the pending job was cancelled. Both runs remain in
+the local database. Test PostgreSQL stopped. Demo and agent remain running.
+
+The payment fault raises two distinct fingerprints. The monitoring overlay
+sends payment:8000 /pay HighErrorRate only to the existing diagnostic
+receiver, even if it occurs alone. The customer-facing checkout alert goes
+to intake. This is a demo routing choice. Distinct occurrences reaching
+intake can still create separate incidents for one underlying cause.
+No worker or remediation runs. No commit or push.
+
+### Milestone 4 correction — Group incidents by service
+
+This supersedes the earlier diagnostics-only /pay routing. The intake
+overlay delivers every ShopKart alert to the agent and diagnostic receiver.
+Revision 0002_service_grouping retained resolved incidents 64 and 65 as
+payment history. It permits many alerts per incident and enforces one
+open incident per service. Transaction-level advisory locks serialize
+changes by service. Fingerprint and start time still identify each alert.
+The last resolution closes the incident and cancels pending work.
+
+Use the Milestone 4 commands above. For an existing stack, stop intake
+before upgrading with docker compose stop intake. After starting monitoring,
+reload the mounted configuration with the following command.
+
+```powershell
+docker compose -f monitoring/compose.yaml -f monitoring/intake.yaml restart alertmanager
+```
+
+Verification passed 37 tests. The migration check passed in 0.51 s, agent
+unit and integration tests passed 25 in 2.33 s, monitoring passed 2 in
+1.27 s and ShopKart passed 9 in 2.57 s. The three application suites each
+reported two existing deprecation warnings. Coverage includes isolated
+/pay, both orders, concurrent arrivals and resolutions, partial recovery,
+mixed notifications, distinct services, migration conflicts and downgrade
+protection. Alembic schema comparison, pip check, Alertmanager route and
+configuration checks, Prometheus configuration and rule tests passed.
+Reviewed the changes. Git diff --check reported line-ending warnings only.
+
+A real local payment failure returned 502 and created two HighErrorRate
+alerts (/pay and /checkout) on payment incident 66 with job 3. Two grouped
+replays took 43.6 and 17.5 ms and produced four duplicate audit entries.
+After reset, checkout returned 200. One alert_resolved event preceded
+incident_resolved. Both alerts resolved and job 3 was cancelled. The
+verifier confirmed healthy targets and no active alerts. The test database
+was stopped. Demo services remain running. No commit or push.
+
+The service mapping treats checkout as payment even if the root cause is
+elsewhere. Concurrent issues assigned to that service share an incident.
+Downgrade to 0001 is blocked when multiple alerts share an incident.
+
+## Before Milestone 5 — Paused before commit
+
+**Finished.** All 37 Pytest tests passed (1 migration, 25 agent, 2 monitoring,
+9 ShopKart). Four ShopKart requests timed out in the sandbox. The full
+ShopKart suite passed with local Docker access. Alembic schema comparison,
+Prometheus configuration and rule tests, and Alertmanager configuration
+checks passed. The temporary test database was stopped.
+
+The live intake check grouped two payment alerts under incident 67 and job 4.
+Checkout recovered from HTTP 502 to 200. Both alerts resolved and the job
+was cancelled under Milestone 4 rules. The monitoring verifier reported
+firing and resolution for all seven faults and RepeatedRestarts.
+
+The already-running ShopKart fault cycle finished with exit code 0.
+All seven affected endpoints returned HTTP 200 after reset.
+
+**Pre-commit review.** Git ignores both local .env files and .env.webhook.
+Only the two credential-free .env.example templates are included. The 99
+files in the index matched the working tree. Checking them against five
+local credential values and common secret patterns found no exposed
+credentials. The staged diff passed git diff --cached --check.
+Changes are staged. No commit or push was made.
+
+**Untested.** Milestone 5 is planned only. No worker, checkpoint, approval,
+restart or recovery behaviour has been implemented or tested.
+
+**Next step.** Wait for approval to commit the staged work as
+`Milestones 2-4`. Milestone 5 still needs separate plan and dependency approval.

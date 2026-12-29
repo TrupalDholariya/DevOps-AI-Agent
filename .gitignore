@@ -1,0 +1,57 @@
+# Python bytecode and native extensions
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyd
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+.virtualenv/
+
+# Local environment settings
+.env
+.env.*
+!.env.example
+!.env.*.example
+!.env.template
+.envrc
+
+# Tests, coverage and tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+.tox/
+.nox/
+.hypothesis/
+.ipynb_checkpoints/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+*.cover
+
+# Generated packages, documentation and logs
+build/
+dist/
+*.egg-info/
+*.egg
+.eggs/
+docs/_build/
+*.log
+logs/
+*.tmp
+
+# VS Code
+.vscode/
+*.code-workspace
+.history/
+
+# Windows
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/

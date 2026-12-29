@@ -1,0 +1,13 @@
+services:
+  alertmanager:
+    networks: [default, alerts]
+    secrets: [webhook]
+    volumes:
+      - ./alertmanager/intake.yml:/etc/alertmanager/alertmanager.yml:ro
+networks:
+  alerts:
+    external: true
+    name: devops-agent_alerts
+secrets:
+  webhook:
+    file: ../.env.webhook

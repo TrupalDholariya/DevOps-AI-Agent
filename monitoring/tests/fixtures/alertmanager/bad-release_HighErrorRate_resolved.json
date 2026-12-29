@@ -1,0 +1,36 @@
+{
+  "receiver": "local",
+  "status": "resolved",
+  "alerts": [
+    {
+      "status": "resolved",
+      "labels": {
+        "alertname": "HighErrorRate",
+        "instance": "api:8000",
+        "route": "/products/{product_id}"
+      },
+      "annotations": {},
+      "startsAt": "2026-12-29T03:54:37.317Z",
+      "endsAt": "2026-12-29T03:55:09.317Z",
+      "generatorURL": "http://prometheus:9090/graph?g0.expr=sum+by+%28instance%2C+route%29+%28increase%28shopkart_http_requests_total%7Bstatus%3D~%225..%22%7D%5B30s%5D%29%29+%2F+sum+by+%28instance%2C+route%29+%28increase%28shopkart_http_requests_total%5B30s%5D%29%29+%3E+0.1+and+sum+by+%28instance%2C+route%29+%28increase%28shopkart_http_requests_total%5B30s%5D%29%29+%3E%3D+4&g0.tab=1",
+      "fingerprint": "02bf417383544813"
+    }
+  ],
+  "notification_reason": "all alerts resolved",
+  "groupLabels": {
+    "alertname": "HighErrorRate",
+    "instance": "api:8000",
+    "route": "/products/{product_id}"
+  },
+  "commonLabels": {
+    "alertname": "HighErrorRate",
+    "instance": "api:8000",
+    "route": "/products/{product_id}"
+  },
+  "commonAnnotations": {},
+  "routeLabels": {},
+  "externalURL": "http://alertmanager:9093",
+  "version": "4",
+  "groupKey": "{}:{alertname=\"HighErrorRate\", instance=\"api:8000\", route=\"/products/{product_id}\"}",
+  "truncatedAlerts": 0
+}

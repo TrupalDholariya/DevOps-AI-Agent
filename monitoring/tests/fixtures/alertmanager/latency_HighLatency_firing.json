@@ -1,0 +1,36 @@
+{
+  "receiver": "local",
+  "status": "firing",
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": {
+        "alertname": "HighLatency",
+        "instance": "api:8000",
+        "route": "/search"
+      },
+      "annotations": {},
+      "startsAt": "2026-12-29T03:58:45.317Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "generatorURL": "http://prometheus:9090/graph?g0.expr=histogram_quantile%280.95%2C+sum+by+%28instance%2C+route%2C+le%29+%28rate%28shopkart_http_request_duration_seconds_bucket%5B30s%5D%29%29%29+%3E+2+and+sum+by+%28instance%2C+route%29+%28increase%28shopkart_http_request_duration_seconds_count%5B30s%5D%29%29+%3E%3D+4&g0.tab=1",
+      "fingerprint": "1a218c699f7026e3"
+    }
+  ],
+  "notification_reason": "first notification",
+  "groupLabels": {
+    "alertname": "HighLatency",
+    "instance": "api:8000",
+    "route": "/search"
+  },
+  "commonLabels": {
+    "alertname": "HighLatency",
+    "instance": "api:8000",
+    "route": "/search"
+  },
+  "commonAnnotations": {},
+  "routeLabels": {},
+  "externalURL": "http://alertmanager:9093",
+  "version": "4",
+  "groupKey": "{}:{alertname=\"HighLatency\", instance=\"api:8000\", route=\"/search\"}",
+  "truncatedAlerts": 0
+}

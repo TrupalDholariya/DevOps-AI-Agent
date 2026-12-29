@@ -1,0 +1,36 @@
+{
+  "receiver": "local",
+  "status": "resolved",
+  "alerts": [
+    {
+      "status": "resolved",
+      "labels": {
+        "alertname": "DatabaseConnectionFailure",
+        "instance": "api:8000",
+        "job": "shopkart"
+      },
+      "annotations": {},
+      "startsAt": "2026-12-29T03:59:35.317Z",
+      "endsAt": "2026-12-29T03:59:45.317Z",
+      "generatorURL": "http://prometheus:9090/graph?g0.expr=shopkart_db_up+%3D%3D+0&g0.tab=1",
+      "fingerprint": "7e22775354918eb5"
+    }
+  ],
+  "notification_reason": "all alerts resolved",
+  "groupLabels": {
+    "alertname": "DatabaseConnectionFailure",
+    "instance": "api:8000",
+    "job": "shopkart"
+  },
+  "commonLabels": {
+    "alertname": "DatabaseConnectionFailure",
+    "instance": "api:8000",
+    "job": "shopkart"
+  },
+  "commonAnnotations": {},
+  "routeLabels": {},
+  "externalURL": "http://alertmanager:9093",
+  "version": "4",
+  "groupKey": "{}:{alertname=\"DatabaseConnectionFailure\", instance=\"api:8000\", job=\"shopkart\"}",
+  "truncatedAlerts": 0
+}

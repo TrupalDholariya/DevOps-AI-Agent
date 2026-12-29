@@ -1,0 +1,4 @@
+\getenv password APP_PASSWORD
+CREATE ROLE shop LOGIN PASSWORD :'password';
+GRANT CONNECT ON DATABASE shop TO shop;
+GRANT CREATE, USAGE ON SCHEMA public TO shop;

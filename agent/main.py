@@ -7,6 +7,8 @@ from fastapi import FastAPI
 from pydantic import ValidationError
 
 from agent.api.health import router
+from agent.api.webhooks import router as webhooks
+from agent.db.session import database
 from agent.core.config import Settings
 from agent.core.logging import logging_config
 
@@ -14,11 +16,20 @@ from agent.core.logging import logging_config
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logging.getLogger("agent").info("Agent API starting")
-    yield
+    settings = Settings(_env_file=".env", _env_file_encoding="utf-8")
+    app.state.token = settings.token_file.read_bytes().strip() if settings.token_file else None
+    engine = database(settings) if settings.db_password else None
+    app.state.engine = engine
+    try:
+        yield
+    finally:
+        if engine is not None:
+            engine.dispose()
 
 
 app = FastAPI(title="DevOps Agent", lifespan=lifespan)
 app.include_router(router)
+app.include_router(webhooks)
 
 
 def main() -> None:

@@ -1,0 +1,8 @@
+**
+!requirements.lock
+!app/**
+!payment_service/**
+!migrations/**
+!releases/**
+!alembic.ini
+**/__pycache__/**

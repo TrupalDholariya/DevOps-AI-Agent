@@ -1,0 +1,86 @@
+name: devops-agent
+services:
+  agent-db:
+    image: postgres:16-alpine
+    mem_limit: 256m
+    environment:
+      POSTGRES_DB: agent
+      POSTGRES_PASSWORD: ${AGENT_ADMIN_PASSWORD:?Set admin password}
+      INTAKE_PASSWORD: ${AGENT_DB_PASSWORD:?Set intake password}
+    volumes:
+      - data:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "localhost", "-U", "postgres", "-d", "agent"]
+      interval: 2s
+      retries: 20
+  migrate:
+    image: devops-agent:local
+    build: .
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      AGENT_DB_PASSWORD: ${AGENT_ADMIN_PASSWORD}
+      AGENT_DB_USER: postgres
+    depends_on:
+      agent-db:
+        condition: service_healthy
+  intake:
+    image: devops-agent:local
+    read_only: true
+    mem_limit: 256m
+    environment:
+      AGENT_DB_PASSWORD: ${AGENT_DB_PASSWORD}
+      AGENT_TOKEN_FILE: /run/secrets/webhook
+    secrets: [webhook]
+    networks: [default, alerts]
+    ports: ["127.0.0.1:8000:8000"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+  test-db:
+    profiles: [test]
+    image: postgres:16-alpine
+    tmpfs: [/var/lib/postgresql/data]
+    networks: [testing]
+    environment:
+      POSTGRES_DB: agent_test
+      POSTGRES_PASSWORD: ${AGENT_ADMIN_PASSWORD}
+      INTAKE_PASSWORD: ${AGENT_DB_PASSWORD}
+    volumes: ["./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "localhost", "-U", "postgres", "-d", "agent_test"]
+      interval: 2s
+      retries: 20
+  tests:
+    profiles: [test]
+    image: devops-agent:local
+    networks: [testing]
+    command:
+      - sh
+      - -ec
+      - |
+        python -m pytest integration_tests/migration_check.py -q -o cache_dir=/tmp/pytest-cache
+        alembic upgrade head
+        alembic check
+        export AGENT_DB_USER=intake AGENT_DB_PASSWORD="$$INTAKE_PASSWORD"
+        python -m pytest tests integration_tests -q -o cache_dir=/tmp/pytest-cache
+    environment:
+      AGENT_DB_HOST: test-db
+      AGENT_DB_NAME: agent_test
+      INTAKE_PASSWORD: ${AGENT_DB_PASSWORD}
+      AGENT_DB_USER: postgres
+      AGENT_DB_PASSWORD: ${AGENT_ADMIN_PASSWORD}
+      AGENT_TOKEN_FILE: /run/secrets/webhook
+    secrets: [webhook]
+    depends_on:
+      test-db:
+        condition: service_healthy
+volumes:
+  data:
+networks:
+  alerts:
+  testing:
+    internal: true
+secrets:
+  webhook:
+    file: .env.webhook

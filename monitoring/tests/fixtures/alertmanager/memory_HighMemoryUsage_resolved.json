@@ -1,0 +1,36 @@
+{
+  "receiver": "local",
+  "status": "resolved",
+  "alerts": [
+    {
+      "status": "resolved",
+      "labels": {
+        "alertname": "HighMemoryUsage",
+        "instance": "api:8000",
+        "job": "shopkart"
+      },
+      "annotations": {},
+      "startsAt": "2026-12-29T04:00:53.317Z",
+      "endsAt": "2026-12-29T04:01:03.317Z",
+      "generatorURL": "http://prometheus:9090/graph?g0.expr=shopkart_memory_ratio+%3E+0.8&g0.tab=1",
+      "fingerprint": "9d9565d81e65de46"
+    }
+  ],
+  "notification_reason": "all alerts resolved",
+  "groupLabels": {
+    "alertname": "HighMemoryUsage",
+    "instance": "api:8000",
+    "job": "shopkart"
+  },
+  "commonLabels": {
+    "alertname": "HighMemoryUsage",
+    "instance": "api:8000",
+    "job": "shopkart"
+  },
+  "commonAnnotations": {},
+  "routeLabels": {},
+  "externalURL": "http://alertmanager:9093",
+  "version": "4",
+  "groupKey": "{}:{alertname=\"HighMemoryUsage\", instance=\"api:8000\", job=\"shopkart\"}",
+  "truncatedAlerts": 0
+}

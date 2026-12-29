@@ -1,0 +1,6 @@
+.env
+.venv/
+.fault.tmp
+*.log
+__pycache__/
+.pytest_cache/

@@ -1,0 +1,11 @@
+route:
+  receiver: local
+  group_by: ['...']
+  group_wait: 1s
+  group_interval: 2s
+  repeat_interval: 5m
+receivers:
+  - name: local
+    webhook_configs:
+      - url: http://receiver:8000/webhooks/alertmanager
+        send_resolved: true

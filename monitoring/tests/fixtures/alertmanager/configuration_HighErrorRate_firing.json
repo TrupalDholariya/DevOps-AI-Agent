@@ -1,0 +1,36 @@
+{
+  "receiver": "local",
+  "status": "firing",
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": {
+        "alertname": "HighErrorRate",
+        "instance": "api:8000",
+        "route": "/shipping/estimate"
+      },
+      "annotations": {},
+      "startsAt": "2026-12-29T03:55:49.317Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "generatorURL": "http://prometheus:9090/graph?g0.expr=sum+by+%28instance%2C+route%29+%28increase%28shopkart_http_requests_total%7Bstatus%3D~%225..%22%7D%5B30s%5D%29%29+%2F+sum+by+%28instance%2C+route%29+%28increase%28shopkart_http_requests_total%5B30s%5D%29%29+%3E+0.1+and+sum+by+%28instance%2C+route%29+%28increase%28shopkart_http_requests_total%5B30s%5D%29%29+%3E%3D+4&g0.tab=1",
+      "fingerprint": "a9b2be3b3c1abeaa"
+    }
+  ],
+  "notification_reason": "first notification",
+  "groupLabels": {
+    "alertname": "HighErrorRate",
+    "instance": "api:8000",
+    "route": "/shipping/estimate"
+  },
+  "commonLabels": {
+    "alertname": "HighErrorRate",
+    "instance": "api:8000",
+    "route": "/shipping/estimate"
+  },
+  "commonAnnotations": {},
+  "routeLabels": {},
+  "externalURL": "http://alertmanager:9093",
+  "version": "4",
+  "groupKey": "{}:{alertname=\"HighErrorRate\", instance=\"api:8000\", route=\"/shipping/estimate\"}",
+  "truncatedAlerts": 0
+}

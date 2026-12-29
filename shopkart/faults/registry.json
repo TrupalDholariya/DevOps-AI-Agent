@@ -1,0 +1,47 @@
+{
+  "bad-release": {
+    "env": {
+      "SK_VERSION": "v2"
+    },
+    "path": "/products/1",
+    "status": 500
+  },
+  "database": {
+    "stop": "db",
+    "path": "/cart/{cart_id}",
+    "status": 503
+  },
+  "crash": {
+    "stop": "api",
+    "path": "/health/live",
+    "status": 0
+  },
+  "latency": {
+    "env": {
+      "SK_DELAY": "1"
+    },
+    "path": "/search",
+    "status": 200
+  },
+  "memory": {
+    "env": {
+      "SK_MEMORY": "1"
+    },
+    "path": "/reports/sales",
+    "status": 0
+  },
+  "configuration": {
+    "env": {
+      "SK_REGION": "invalid"
+    },
+    "path": "/shipping/estimate",
+    "status": 500
+  },
+  "payment": {
+    "env": {
+      "SK_PAYMENT": "1"
+    },
+    "path": "/checkout",
+    "status": 502
+  }
+}

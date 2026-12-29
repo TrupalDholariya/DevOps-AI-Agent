@@ -1,0 +1,57 @@
+rule_files: [alerts.yml]
+evaluation_interval: 2s
+tests:
+  - interval: 2s
+    input_series:
+      - series: 'up{job="shopkart", instance="api"}'
+        values: '0x10 1x100'
+      - series: 'shopkart_db_up{instance="api"}'
+        values: '0x10 1x100'
+      - series: 'shopkart_memory_ratio{instance="api"}'
+        values: '0.9x10 0.4x100'
+      - series: 'shopkart_start_seconds{instance="api", container="a"}'
+        values: '1 2 3 4x100'
+      - series: 'shopkart_http_requests_total{route="/x",status="500",instance="api"}'
+        values: '0+2x25 50x75'
+      - series: 'shopkart_http_requests_total{route="/low",status="500",instance="api"}'
+        values: '0x12 1x90'
+      - series: 'shopkart_http_request_duration_seconds_bucket{route="/x",instance="api",le="2"}'
+        values: '0x100'
+      - series: 'shopkart_http_request_duration_seconds_bucket{route="/x",instance="api",le="6"}'
+        values: '0+2x25 50x75'
+      - series: 'shopkart_http_request_duration_seconds_bucket{route="/x",instance="api",le="+Inf"}'
+        values: '0+2x25 50x75'
+      - series: 'shopkart_http_request_duration_seconds_count{route="/x",instance="api"}'
+        values: '0+2x25 50x75'
+    alert_rule_test:
+      - eval_time: 14s
+        alertname: ServiceDown
+        exp_alerts: []
+      - eval_time: 18s
+        alertname: ServiceDown
+        exp_alerts:
+          - exp_labels: {job: shopkart, instance: api}
+      - eval_time: 18s
+        alertname: DatabaseConnectionFailure
+        exp_alerts:
+          - exp_labels: {instance: api}
+      - eval_time: 18s
+        alertname: HighMemoryUsage
+        exp_alerts:
+          - exp_labels: {instance: api}
+      - eval_time: 18s
+        alertname: RepeatedRestarts
+        exp_alerts:
+          - exp_labels: {instance: api, container: a}
+      - eval_time: 40s
+        alertname: HighErrorRate
+        exp_alerts:
+          - exp_labels: {instance: api, route: /x}
+      - eval_time: 40s
+        alertname: HighLatency
+        exp_alerts:
+          - exp_labels: {instance: api, route: /x}
+    promql_expr_test:
+      - expr: ALERTS
+        eval_time: 150s
+        exp_samples: []

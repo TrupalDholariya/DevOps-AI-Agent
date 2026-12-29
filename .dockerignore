@@ -1,0 +1,9 @@
+**
+!requirements.lock
+!agent/**
+!alembic.ini
+!migrations/**
+!tests/**
+!integration_tests/**
+!monitoring/tests/fixtures/**
+**/__pycache__
