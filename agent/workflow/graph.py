@@ -1,4 +1,6 @@
 """No external actions. All decisions are re-read from PostgreSQL."""
+import asyncio
+import os
 from typing import TypedDict
 
 from langgraph.checkpoint.postgres import PostgresSaver
@@ -14,6 +16,7 @@ class State(TypedDict, total=False):
     symptom_service: str
     revision: int
     alerts: list[dict]
+    evidence: list[dict]
     root_cause: str | None
     diagnosis: str
     proposal: str | None
@@ -30,7 +33,12 @@ def build(db: DB, owner: Claim, saver: PostgresSaver, limit: int,
             """, (owner.incident,)).fetchall()
             if not alerts:
                 raise ValueError("No evidence for incident")
-            return dict(alerts=alerts, revision=job["revision"], symptom_service=job["service"])
+        evidence = []
+        if os.getenv("MCP_ENABLED") == "1":
+            from agent.evidence.client import collect as gather
+            evidence = asyncio.run(gather(db, owner, job["revision"], job["service"]))
+        return dict(alerts=alerts, revision=job["revision"], symptom_service=job["service"],
+                    evidence=evidence)
 
     def diagnose(state: State) -> dict:
         with locked(db, owner, limit):

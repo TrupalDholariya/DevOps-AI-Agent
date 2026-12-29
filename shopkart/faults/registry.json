@@ -18,28 +18,28 @@
   },
   "latency": {
     "env": {
-      "SK_DELAY": "1"
+      "SK_PROFILE": "1"
     },
     "path": "/search",
     "status": 200
   },
   "memory": {
     "env": {
-      "SK_MEMORY": "1"
+      "SK_PROFILE": "2"
     },
     "path": "/reports/sales",
     "status": 0
   },
   "configuration": {
     "env": {
-      "SK_REGION": "invalid"
+      "SK_PROFILE": "3"
     },
     "path": "/shipping/estimate",
     "status": 500
   },
   "payment": {
     "env": {
-      "SK_PAYMENT": "1"
+      "SK_PROVIDER": "1"
     },
     "path": "/checkout",
     "status": 502

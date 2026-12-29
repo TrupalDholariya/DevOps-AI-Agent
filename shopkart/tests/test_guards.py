@@ -11,7 +11,7 @@ from scripts import controller
 def test_memory_guard(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DB_PASSWORD", "")
     monkeypatch.setenv("SHOPKART_LOCAL", "1")
-    monkeypatch.setenv("REPORT_MEMORY", "1")
+    monkeypatch.setenv("RUNTIME_PROFILE", "2")
     api = importlib.import_module("app.main")
     monkeypatch.setattr(Path, "exists", lambda self: True)
     monkeypatch.setattr(Path, "read_text", lambda self: "max")

@@ -63,6 +63,38 @@ def job(db: DB, incident: int) -> dict:
     return db.execute("SELECT * FROM jobs WHERE incident_id=%s", (incident,)).fetchone()
 
 
+def test_planted_secrets_absent_from_checkpoints_and_audit(case: tuple, monkeypatch) -> None:
+    from langgraph.checkpoint.postgres import PostgresSaver
+    from agent.evidence import client
+
+    db, review, incident, _ = case
+    planted = [token_hex(12) for _ in range(5)]
+
+    async def reply(source: str, args: dict) -> dict:
+        if source == "database":
+            raise ValueError("password=" + planted[0])
+        if source == "github":
+            return {"status": "ok", "data": [{"sha": planted[1], "message": "token=" + planted[2]}]}
+        return {"status": "ok", "data": {"logs": "sample line\nAuthorization: Bearer " + planted[3],
+                                          "nested": [{"password": planted[4]}]}}
+
+    monkeypatch.setenv("MCP_ENABLED", "1")
+    monkeypatch.setattr(client, "invoke", reply)
+    assert run_once(role("worker"), "redaction")
+    assert job(db, incident)["status"] == "waiting_approval"
+    config = {"configurable": {"thread_id": f"incident-{incident}"}}
+    snapshots = [row.checkpoint["channel_values"] for row in PostgresSaver(db).list(config)]
+    # Only the isolated test database owner may inspect the append-only audit table.
+    with connect(Settings(db_user="postgres", db_password=SecretStr(os.environ["TEST_OBSERVER_PASSWORD"]))) as observer:
+        events = observer.execute("SELECT event_type,details FROM audit_events WHERE incident_id=%s",
+                                  (incident,)).fetchall()
+    assert any(s.get("evidence") for s in snapshots)
+    assert "sample line" in str(snapshots) and "[REDACTED]" in str(snapshots)
+    for kind in ("evidence_started", "evidence_finished"):
+        assert sum(e["event_type"] == kind for e in events) == len(client.plan("payment"))
+    assert all(secret not in str(snapshots) and secret not in str(events) for secret in planted)
+
+
 def process(name: str, *args: str) -> subprocess.CompletedProcess:
     env = dict(os.environ, AGENT_DB_USER="agent_" + name,
                AGENT_DB_PASSWORD=os.environ[name.upper() + "_PASSWORD"])

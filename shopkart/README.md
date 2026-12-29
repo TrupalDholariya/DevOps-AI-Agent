@@ -68,7 +68,7 @@ Substitute any name in the table for bad-release in all three commands.
 | crash | GET /health/live | API exited, OOMKilled false | Start API |
 | latency | GET /search | 200 after five seconds | Remove delay |
 | memory | GET /reports/sales | API exited, OOMKilled true | Recreate API without allocation |
-| configuration | GET /shipping/estimate | 500, unsupported SHIPPING_REGION | Restore US |
+| configuration | GET /shipping/estimate | 500, no rates for destination | Restore default profile |
 | payment | POST /checkout | 502, processor returns 503, cart remains | Restore payment and retry checkout |
 
 Run `.\scripts\verify.ps1` for a complete sequential test with recovery

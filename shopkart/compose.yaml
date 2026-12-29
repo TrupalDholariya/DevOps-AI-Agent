@@ -21,7 +21,7 @@ services:
     mem_limit: 128m
     environment:
       SHOPKART_LOCAL: "1"
-      PAYMENT_FAILURE: "${SK_PAYMENT:-0}"
+      RUNTIME_PROFILE: "${SK_PROVIDER:-0}"
     healthcheck:
       <<: *health
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/health/live')"]
@@ -33,9 +33,7 @@ services:
     environment:
       SHOPKART_LOCAL: "1"
       DB_PASSWORD: ${DB_PASSWORD:?Run scripts/build.ps1}
-      SHIPPING_REGION: "${SK_REGION:-US}"
-      SEARCH_DELAY: "${SK_DELAY:-0}"
-      REPORT_MEMORY: "${SK_MEMORY:-0}"
+      RUNTIME_PROFILE: "${SK_PROFILE:-0}"
     depends_on:
       db: {condition: service_healthy}
       payment: {condition: service_healthy}

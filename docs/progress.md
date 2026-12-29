@@ -301,3 +301,92 @@ execution on restart. All eight monitoring scenarios and the seven-fault
 ShopKart cycle passed. The final database check showed 11 self-resolved
 jobs after incident 113 with zero executions. All three ShopKart services
 were healthy. The original monitoring fixtures were preserved.
+
+## Milestone 6 — Read-only MCP evidence
+
+Built on Milestone 5 commit `82d3c49`. The worker collects evidence outside
+the job lock and saves each revision in its existing PostgreSQL LangGraph
+checkpoint. A firing checkpoint remains available after resolution. Existing
+audit_events hold per-call starts and outcomes. Approval and execution
+remain simulated. No additional migration was needed.
+
+Four isolated MCP servers expose Docker status, image and bounded logs,
+GitHub commits and diffs, fixed PostgreSQL health queries and four fixed
+Prometheus queries. The restricted proxy alone mounts the Docker socket.
+The ShopKart reader has a separate generated password. Checked compatibility
+with Python 3.10, mcp 1.30.0 and httpx 0.29.0. Both pip checks passed.
+
+### Reproduce locally
+
+With healthy ShopKart and agent intake, run from the repository root.
+
+```powershell
+.\shopkart\scripts\build.ps1
+docker compose -f shopkart/compose.yaml up -d --wait
+.\scripts\evidence.ps1
+docker compose --profile evidence up -d --build
+docker compose -f monitoring/compose.yaml -f monitoring/intake.yaml up -d
+.\.venv\Scripts\python.exe -m pytest -q
+docker compose --profile test run --rm tests
+.\.venv\Scripts\python.exe monitoring/scripts/verify_evidence.py
+```
+
+The fault driver disrupts only the local demo and preserves monitoring
+fixtures. The restart alert takes up to two minutes to clear. To inspect
+saved evidence checks again, use the incident IDs from the run.
+
+```powershell
+Get-Content monitoring/scripts/check_checkpoint.py -Raw | docker compose exec -T worker python - bad-release=133 configuration=134 payment=135 latency=136 database=137 crash=138 memory=139 restarts=140
+```
+
+### Results
+
+Windows passed 36 agent tests. Docker passed 75 tests including the agent
+unit tests, plus one migration check. ShopKart passed 9 tests and the
+monitoring receiver passed 2. Alembic found no drift. Dependency checks,
+Prometheus configuration and rule tests and Alertmanager validation passed.
+Warnings concerned OpenTelemetry and Starlette's HTTP test client.
+
+### Security and evidence checks
+
+- `tests/test_evidence.py` checks that restart and delete fail at the
+  proxy before transport and are refused by the Docker MCP server.
+- `monitoring/scripts/check_reader.py` verified SQLSTATE 25006 for a
+  read-only DELETE and 42501 for UPDATE, DELETE, INSERT and CREATE
+  with transaction read-only mode disabled. All probes force rollback.
+- `integration_tests/test_workflow.py` injected five random markers into
+  simulated evidence and errors. Neither the saved checkpoints nor the
+  audit rows contained them. The test requires safe log content, redaction
+  markers and matching start and finish counts.
+- ShopKart uses numeric runtime profiles instead of named injection
+  flags. The shipping log describes the symptom. The proxy omits all
+  environment settings. The verifier checks container settings, the last
+  100 log entries per container and recent Prometheus names and labels
+  for known markers. Fault names remain in the local test controller.
+
+| Incident | Fault | Evidence verified in the firing checkpoint |
+| --- | --- | --- |
+| 133 | Bad release | v2 image and 100% product route errors |
+| 134 | Configuration | v1 image and 100% shipping route errors |
+| 135 | Payment | 100% errors on /pay and /checkout |
+| 136 | Latency | 5.9 s search p95 |
+| 137 | Database | Exited database container and failed connection |
+| 138 | Crash | Exited API container |
+| 139 | Memory | 88.9% memory usage before the API exited |
+| 140 | Restarts | Three start-time changes in two minutes |
+
+All eight jobs closed as self_resolved with zero executions. The audit
+table contained 231 starts and 231 finishes. All three demo services
+were healthy at the end. The temporary test database was stopped.
+
+The combined verifier ran against rebuilt agent and ShopKart images.
+It checked each firing checkpoint before resetting the demo, and the
+known-marker scans passed at baseline and during all eight cases.
+
+### Limits
+
+Live GitHub access remains **untested** pending the repository URL.
+Mocked tests cover path restrictions and redaction. GitHub is recorded
+as unconfigured in the local run. Pattern matching can miss unfamiliar
+secrets. A failed connection alone cannot distinguish an outage from
+bad credentials. Evidence is diagnostic and cannot authorize an action.

@@ -166,7 +166,66 @@ AGENT_HEARTBEAT_SECONDS=15, AGENT_MAX_RECOVERIES=3, AGENT_STEP_LIMIT=20
 per invocation and AGENT_TOTAL_STEPS=40 per job. Set overrides in the
 worker service environment. Keep heartbeat shorter than the lease.
 
-Evidence consists of stored alert labels and status. Diagnosis, proposed
-restart, execution and verification are placeholders. Success does not
-prove actual service recovery. No Docker actions, model calls, MCP tools
-or tracing are enabled. The reviewer uses a shared local test role.
+Diagnosis, proposed restart, execution and verification remain simulated.
+The reviewer uses a shared local test role. No model calls or tracing are enabled.
+
+## Milestone 6 — Read-only incident evidence
+
+Start the local ShopKart demo, agent intake and monitoring with the intake
+override as described above. Run these commands from the repository root.
+
+```powershell
+.\scripts\evidence.ps1
+docker compose --profile evidence up -d --build
+docker compose -f monitoring/compose.yaml -f monitoring/intake.yaml up -d
+.\.venv\Scripts\python.exe monitoring/scripts/verify_evidence.py
+```
+
+The first command generates a local password in the ignored root .env and
+provisions a separate ShopKart reader on an existing or fresh database.
+It enables collection when Compose recreates the worker. Use the evidence
+profile to start the readers with it. The last command deliberately disrupts
+the local demo, waits for real firing checkpoints and restores each fault.
+Pass individual cases such as `latency memory` for a shorter run.
+After upgrading ShopKart, rebuild its images with `.\shopkart\scripts\build.ps1`
+and run `docker compose -f shopkart/compose.yaml up -d --wait` before testing.
+Keep the traffic generator in this script as the only test driver.
+
+### Evidence safety checks
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests/test_evidence.py -v
+docker compose --profile test run --rm tests
+Get-Content monitoring/scripts/check_reader.py -Raw | docker compose --profile evidence exec -T db-reader python -
+```
+
+The proxy test fails if a restart or delete reaches its Docker transport.
+The isolated workflow test injects five random values into simulated tool
+replies and exceptions, then reads PostgreSQL checkpoints and audit events.
+The reader probe uses zero-row statements and forced rollback. It checks
+both the default read-only transaction and the underlying role permissions.
+The live cycle also scans recent logs, container settings and Prometheus
+series for known fault markers before testing and during every incident.
+
+The worker uses the MCP Python SDK over internal Streamable HTTP. Each
+server exposes one read-only tool with fixed choices. Docker status, image
+and recent logs pass through a restricted proxy. Only that proxy mounts
+the engine socket. PostgreSQL returns availability and aggregate statistics.
+Prometheus returns route error ratios and p95 seconds over 30 seconds,
+memory usage as a fraction of the limit, and start-time changes over two
+minutes. Targets are api and payment. Missing samples and NaN indicate
+unavailable measurements. Database incidents also collect API evidence.
+
+Leave EVIDENCE_REPO and EVIDENCE_TOKEN unset until a repository is supplied.
+The GitHub server accepts one configured owner/repository and optionally a
+token scoped to read its contents. It reads up to ten commits and the newest
+commit's diff. Treat messages, patches, logs and labels as untrusted data.
+
+Evidence lives in the incident's LangGraph PostgreSQL checkpoints. Audit
+events record call starts, results, revision, timing and sizes. Failed
+sources do not block other sources. No new schema migration is needed.
+The collection deadline is 30 seconds with a 16 KiB data limit per call
+and a 64 KiB budget per collection including reserved metadata space.
+Pattern-based redaction cannot guarantee removal of arbitrary secrets.
+Use only the local demo. The proxy is trusted because its process can
+access the Docker socket. Do not publish these internal services.

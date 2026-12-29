@@ -63,7 +63,7 @@ def product(product_id: int) -> dict:
 
 @app.get("/search")
 def search(q: str = "") -> list[dict]:
-    if local() and os.getenv("SEARCH_DELAY") == "1":
+    if local() and os.getenv("RUNTIME_PROFILE") == "1":
         time.sleep(5)
     return [p for p in listing() if q.casefold() in p["name"].casefold()]
 
@@ -109,10 +109,10 @@ def remove(cart_id: UUID, product_id: int) -> dict:
 
 @app.get("/shipping/estimate")
 def shipping(request: Request) -> dict:
-    region = os.getenv("SHIPPING_REGION", "US")
+    region = "ZZ" if local() and os.getenv("RUNTIME_PROFILE") == "3" else os.getenv("SHIPPING_REGION", "US")
     if region != "US":
-        request.state.event.update(error="Unsupported SHIPPING_REGION")
-        raise HTTPException(500, "Unsupported shipping configuration")
+        request.state.event.update(error="No shipping rates for destination")
+        raise HTTPException(500, "Shipping estimate unavailable")
     return {"cents": 500}
 
 
@@ -151,7 +151,7 @@ def order(order_id: int) -> dict:
 
 @app.get("/reports/sales")
 def sales() -> dict:
-    if local() and os.getenv("REPORT_MEMORY") == "1":
+    if local() and os.getenv("RUNTIME_PROFILE") == "2":
         limit = Path("/sys/fs/cgroup/memory.max")
         if not Path("/.dockerenv").exists() or not limit.exists() or limit.read_text().strip() != "268435456":
             raise HTTPException(409, "Requires isolated 256 MiB container")

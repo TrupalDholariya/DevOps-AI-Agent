@@ -7,6 +7,8 @@ name = "devops-ai-agent"
 version = "0.1.0"
 requires-python = ">=3.10,<3.11"
 dependencies = [
+    "mcp==1.30.0",
+    "httpx==0.29.0",
     "langgraph==1.2.25",
     "langgraph-checkpoint-postgres==3.2.1",
     "SQLAlchemy==2.0.44",
@@ -19,7 +21,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest==9.2.0", "httpx==0.29.0"]
+dev = ["pytest==9.2.0"]
 
 [tool.setuptools.packages.find]
 include = ["agent", "agent.*"]

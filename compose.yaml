@@ -1,5 +1,48 @@
 name: devops-agent
+x-evidence: &evidence
+  profiles: [evidence]
+  image: devops-agent:local
+  command: ["python", "-m", "agent.evidence.server"]
+  read_only: true
+  mem_limit: 192m
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
 services:
+  socket-proxy:
+    <<: *evidence
+    user: "0:0"
+    command: ["python", "-m", "uvicorn", "agent.evidence.proxy:app", "--host", "0.0.0.0", "--no-access-log"]
+    volumes: ["/var/run/docker.sock:/var/run/docker.sock:ro"]
+    networks: [socket]
+  docker-reader:
+    <<: *evidence
+    environment: {SOURCE: docker}
+    networks:
+      socket: {}
+      evidence: {aliases: [mcp-docker]}
+  db-reader:
+    <<: *evidence
+    environment:
+      SOURCE: database
+      SHOP_READ_PASSWORD: ${SHOP_READ_PASSWORD:-}
+    networks:
+      shop: {}
+      evidence: {aliases: [mcp-database]}
+  metrics-reader:
+    <<: *evidence
+    environment: {SOURCE: metrics}
+    networks:
+      shop: {}
+      evidence: {aliases: [mcp-metrics]}
+  github-reader:
+    <<: *evidence
+    environment:
+      SOURCE: github
+      EVIDENCE_REPO: ${EVIDENCE_REPO:-}
+      EVIDENCE_TOKEN: ${EVIDENCE_TOKEN:-}
+    networks:
+      outbound: {}
+      evidence: {aliases: [mcp-github]}
   agent-db:
     image: postgres:16-alpine
     mem_limit: 256m
@@ -27,12 +70,14 @@ services:
       agent-db:
         condition: service_healthy
   worker:
+    networks: [default, evidence]
     image: devops-agent:local
     command: ["python", "-m", "agent.worker.main"]
     read_only: true
     mem_limit: 384m
     environment:
       AGENT_DB_USER: agent_worker
+      MCP_ENABLED: ${SHOP_READ_PASSWORD:+1}
       AGENT_DB_PASSWORD: ${WORKER_PASSWORD}
       LANGSMITH_TRACING: "false"
       LANGGRAPH_STRICT_MSGPACK: "true"
@@ -87,6 +132,7 @@ services:
         alembic check
         python -m agent.worker.setup
         python -m pip --no-cache-dir check
+        export TEST_OBSERVER_PASSWORD="$$AGENT_DB_PASSWORD"
         export AGENT_DB_USER=intake AGENT_DB_PASSWORD="$$INTAKE_PASSWORD"
         python -m pytest tests integration_tests -q -o cache_dir=/tmp/pytest-cache
     environment:
@@ -107,6 +153,10 @@ services:
 volumes:
   data:
 networks:
+  socket: {internal: true}
+  evidence: {internal: true}
+  outbound: {}
+  shop: {external: true, name: shopkart-local_default}
   alerts:
   testing:
     internal: true

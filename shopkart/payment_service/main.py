@@ -12,7 +12,7 @@ class Payment(BaseModel):
 
 @app.post("/pay")
 def pay(payment: Payment) -> dict:
-    if local() and os.getenv("PAYMENT_FAILURE") == "1":
+    if local() and os.getenv("RUNTIME_PROFILE") == "1":
         raise HTTPException(503, "Processor unavailable")
     return {"paid": True}
 
