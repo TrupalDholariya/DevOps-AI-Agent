@@ -54,6 +54,7 @@ agent on port 8000. From the repository root in PowerShell run
 
 ```powershell
 .\scripts\setup.ps1
+docker compose stop worker intake
 docker compose up -d --build --wait intake
 docker compose -f monitoring/compose.yaml -f monitoring/intake.yaml up -d
 docker compose -f monitoring/compose.yaml -f monitoring/intake.yaml restart alertmanager
@@ -84,7 +85,7 @@ payloads and 503 for unavailable intake. A fingerprint and start time
 identify an occurrence. A resolution received first prevents delayed
 firing from creating work. A new start time creates a separate occurrence.
 The API stores the latest state-changing alert payload and records each
-accepted delivery in audit_events. No worker processes jobs yet.
+accepted delivery in audit_events. Keep the worker stopped for this intake-only check.
 
 Migration 0002_service_grouping assigns existing incidents a service from
 their stored labels. Stop the old intake before upgrading an existing stack.
@@ -97,8 +98,75 @@ Unknown instances stay separate, with fingerprint as fallback if missing.
 This grouping assumes checkout affects payment even when the underlying
 cause is elsewhere. PostgreSQL serializes changes per service and enforces
 one open incident per service. The last firing alert to clear closes the
-incident and cancels its pending job. A later occurrence can open a new one.
+incident and leaves its job available for investigation. A later occurrence
+can open a new one. The service identifies where symptoms appeared. Root
+cause remains unknown until supported by evidence.
 
 Use both monitoring Compose files together to enable intake. To return to
 receiver-only mode, run the base monitoring up command before stopping
 the agent with docker compose stop. This preserves the database volume.
+
+## Milestone 5 worker and approval
+
+Use the root directory and PowerShell. Setup adds missing worker and reviewer
+passwords to the ignored .env. Stop older processes before upgrading. Migration
+0003 preserves existing cancelled jobs and refuses a destructive downgrade.
+The migration owner initializes LangGraph tables in the workflow schema.
+The worker and reviewer use separate database roles.
+
+```powershell
+.\scripts\setup.ps1
+docker compose stop intake worker
+docker compose up -d --build --wait intake worker
+docker compose run --rm tests
+docker compose stop test-db
+.\.venv\Scripts\python scripts/verify_workflow.py
+```
+
+The last command sends a synthetic local alert, stops the worker after it
+pauses, records a test approval, starts the worker again, checks for exactly
+one simulated execution and resolves the alert. It temporarily interrupts
+all local worker processing. It leaves the incident and audit history in
+PostgreSQL. It needs neither monitoring nor a ShopKart fault.
+
+For manual testing, use the incident ID from worker logs and the revision
+from status. Review only the current proposal. Choose approve or reject once.
+
+```powershell
+docker compose logs --tail 20 worker
+$incident = 123  # replace with your waiting incident
+docker compose run --rm review status $incident
+docker compose run --rm review approve $incident --revision 1
+# Alternative decision for an undecided proposal
+# docker compose run --rm review reject $incident --revision 1
+```
+
+The local test CLI records an immutable decision, even while the worker is
+offline. Migration 0004 allows review as soon as the worker publishes a
+proposal, including the interval before the interrupt finishes saving.
+Decisions require the current incident ID and proposal revision. The CLI
+cannot execute actions. Restart with `docker compose start worker`.
+The worker uses one checkpoint thread per incident and reads the current
+decision from PostgreSQL on resume. New or resolved alerts invalidate old
+proposals and wake waiting investigations. Duplicate deliveries do neither.
+When all alerts clear before execution, the job closes as self_resolved.
+After simulated execution, changed evidence with ongoing symptoms escalates.
+The job outcome is separate from the alert-driven incident status.
+
+Claims use PostgreSQL row locks with SKIP LOCKED. The checkpoint connection
+owns a session lock so another worker cannot write to the same thread.
+After a crash, recovery requires both expiration of the lease and release
+of that connection. A stalled live connection can delay that job.
+Execution and its audit event commit together. Replaying the step reads
+the execution record and continues verification. Failed verification,
+rejection and exhausted limits escalate without a second action.
+
+Worker environment defaults are AGENT_POLL_SECONDS=2, AGENT_LEASE_SECONDS=60,
+AGENT_HEARTBEAT_SECONDS=15, AGENT_MAX_RECOVERIES=3, AGENT_STEP_LIMIT=20
+per invocation and AGENT_TOTAL_STEPS=40 per job. Set overrides in the
+worker service environment. Keep heartbeat shorter than the lease.
+
+Evidence consists of stored alert labels and status. Diagnosis, proposed
+restart, execution and verification are placeholders. Success does not
+prove actual service recovery. No Docker actions, model calls, MCP tools
+or tracing are enabled. The reviewer uses a shared local test role.

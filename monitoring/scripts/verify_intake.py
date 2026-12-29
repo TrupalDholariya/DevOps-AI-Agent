@@ -19,7 +19,7 @@ def query(sql: str) -> list:
 
 def wait_for_state(baseline: list[int], resolved: bool) -> None:
     deadline = time.monotonic() + 150
-    expected = ["resolved", "resolved", "cancelled"] if resolved else ["firing", "open", "pending"]
+    expected = ["resolved", "resolved", "pending"] if resolved else ["firing", "open", "pending"]
     while time.monotonic() < deadline:
         rows = query(f"""
             SELECT coalesce(json_agg(row_to_json(t)), '[]') FROM (

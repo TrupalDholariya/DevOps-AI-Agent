@@ -213,3 +213,91 @@ restart or recovery behaviour has been implemented or tested.
 
 **Next step.** Wait for approval to commit the staged work as
 `Milestones 2-4`. Milestone 5 still needs separate plan and dependency approval.
+
+## Milestone 5 — Worker and workflow
+
+The preceding pause ended with approved local commit 6af3e17 (Milestones 2-4).
+The worker plan and compatible Python 3.10 pins were approved. Installed
+LangGraph 1.2.25 and langgraph-checkpoint-postgres 3.2.1. The required
+LangSmith client is installed with tracing disabled.
+
+Added a separate worker, PostgreSQL checkpoints, migration 0003_worker,
+restricted worker and reviewer roles, and a local decision command.
+The graph collects alert evidence, records an unknown cause, proposes a
+simulation, interrupts for review, then simulates execution and verification
+or closes without action. Rejections and failures escalate. The service
+label identifies a symptom. Alert changes invalidate stale proposals.
+The worker checks current state before approval and execution. The last
+resolution leaves pending work intact. Old cancelled jobs remain historical.
+
+Follow the [worker setup and test commands](../README.md#milestone-5-worker-and-approval).
+From the root use PowerShell.
+
+```powershell
+.\scripts\setup.ps1
+docker compose up -d --build --wait intake worker
+docker compose run --rm tests
+docker compose stop test-db
+.\.venv\Scripts\python scripts/verify_workflow.py
+```
+
+**Verified.** 53 Pytest tests passed across migration (1), agent (41 in
+13.77 s), ShopKart (9) and monitoring (2). The 12 agent unit tests also
+passed separately on Windows. Deprecation warnings remain in FastAPI
+telemetry and the ShopKart and monitoring TestClient integrations.
+Alembic schema comparison, pip check, Compose validation, Prometheus rule
+tests and Alertmanager configuration checks passed. Reviewed changes and
+ran git diff --check with only Windows line-ending warnings.
+
+Tests covered competing claims, expired ownership, heartbeat renewal,
+recovery limits, step budgets, changing alerts, stale and duplicate decisions,
+role permissions, interrupted queue updates and resolution before and during
+investigation, approval and execution checks. A subprocess exited immediately
+after the simulated execution transaction committed. Recovery continued
+from PostgreSQL and the audit showed one execution. The first regression
+run exposed ORM inserts into worker-only fields. Intake now omits them.
+
+The existing local database upgraded with 14 cancelled jobs preserved.
+Synthetic incident 110 paused at step 4. With the Compose worker stopped,
+the reviewer recorded approval for revision 1. Restart completed step 8
+with one approval request, one decision and one simulated execution.
+The ShopKart payment test returned 502 then 200. Both alerts on incident
+111 resolved while job 48 remained pending. After restart the worker
+completed five steps, recorded self_resolved and executed nothing.
+
+**Limits.** Recovery means all linked alerts cleared. Diagnosis and
+verification are placeholders. No model, MCP, real remediation or external
+escalation runs. The reviewer is a shared local test role. A stalled
+checkpoint connection may delay reclaim until PostgreSQL releases its lock.
+Downgrade is blocked to preserve history. The test database is stopped.
+ShopKart, monitoring, intake and the worker remain running locally.
+
+### Milestone 5 pre-commit review
+
+The review found a window where a decision could be rejected between
+interrupt and queue release. The worker now publishes the proposal under
+the job lock before interrupting. Migration 0004_review_window accepts a
+decision only for that published revision while running or waiting.
+Worker startup requires the agent_worker role.
+
+The following tests are in [test_workflow.py](../integration_tests/test_workflow.py).
+
+| Guarantee | Test |
+| --- | --- |
+| Approval cannot cross into a newer incident on the same service | test_old_approval_cannot_target_recurrence |
+| Approval, rejection or resolution during the transition wakes the job | test_event_between_interrupt_and_wait |
+| Webhook never starts or resumes LangGraph | test_webhook_never_runs_graph |
+| Decisions require the exact proposal revision | test_exact_proposal_revision |
+| Claim and heartbeat use PostgreSQL time | test_leases_use_database_time |
+| Restricted worker identity and privileges | test_worker_role and test_permissions |
+
+Final automated run passed 62 tests. Agent 50 in 14.84 s, migration 1,
+ShopKart 9 and monitoring 2. The same 12 agent unit tests also passed on
+Windows. Alembic schema comparison, dependency checks, Prometheus rules
+and both monitoring configuration checks passed. The local restart
+demo completed incident 113 with one request, decision and execution.
+Incident 114 resolved while the worker was offline and closed without
+execution on restart. All eight monitoring scenarios and the seven-fault
+ShopKart cycle passed. The final database check showed 11 self-resolved
+jobs after incident 113 with zero executions. All three ShopKart services
+were healthy. The original monitoring fixtures were preserved.

@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Annotated
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, UniqueConstraint, func, text
+from sqlalchemy import CheckConstraint, DateTime, FetchedValue, ForeignKey, Index, UniqueConstraint, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -50,17 +50,47 @@ class Alert(Base):
 
 class Job(Base):
     __tablename__ = "jobs"
-    __table_args__ = (CheckConstraint("status IN ('pending','cancelled')"),)
+    __table_args__ = (
+        CheckConstraint("status IN ('pending','cancelled','running','waiting_approval',"
+                        "'completed','escalated')"),
+        Index("ix_jobs_claim", "status", "lease_until", "id"),
+    )
 
     id: Mapped[PrimaryKey]
     incident_id: Mapped[int] = mapped_column(ForeignKey("incidents.id"), unique=True)
     status: Mapped[str]
     attempts: Mapped[int] = mapped_column(server_default="0")
+    revision: Mapped[int] = mapped_column(server_default="1")
+    # Leave worker-owned fields out of restricted intake INSERT statements.
+    proposal_version: Mapped[int | None] = mapped_column(server_default=FetchedValue())
+    steps: Mapped[int] = mapped_column(server_default="0")
+    worker_id: Mapped[str | None] = mapped_column(server_default=FetchedValue())
+    claim_token: Mapped[str | None] = mapped_column(server_default=FetchedValue())
+    lease_until: Mapped[Timestamp | None] = mapped_column(server_default=FetchedValue())
+    heartbeat_at: Mapped[Timestamp | None] = mapped_column(server_default=FetchedValue())
+    completed_at: Mapped[Timestamp | None] = mapped_column(server_default=FetchedValue())
+    last_error: Mapped[str | None] = mapped_column(server_default=FetchedValue())
+    outcome: Mapped[str | None] = mapped_column(server_default=FetchedValue())
+    executed_version: Mapped[int | None] = mapped_column(server_default=FetchedValue())
+    created_at: Mapped[Created]
+
+
+class Approval(Base):
+    __tablename__ = "approvals"
+    __table_args__ = (CheckConstraint("decision IN ('approve','reject')"),)
+
+    incident_id: Mapped[int] = mapped_column(ForeignKey("incidents.id"), primary_key=True)
+    revision: Mapped[int] = mapped_column(primary_key=True)
+    decision: Mapped[str]
     created_at: Mapped[Created]
 
 
 class AuditEvent(Base):
     __tablename__ = "audit_events"
+    __table_args__ = (
+        Index("uq_simulated_execution", "incident_id", unique=True,
+              postgresql_where=text("event_type = 'simulated_execution'")),
+    )
     # Intake can read the generated id only. Leave created_at on the server.
     __mapper_args__ = {"eager_defaults": False}
 

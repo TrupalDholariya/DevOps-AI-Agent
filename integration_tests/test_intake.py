@@ -111,7 +111,8 @@ def test_resolution_and_recurrence(client: TestClient, pair: tuple) -> None:
         alert = session.scalar(select(Alert).filter_by(fingerprint=firing["alerts"][0]["fingerprint"]))
         assert alert.status == "resolved" and alert.delivery_count == 4
         assert session.get(Incident, alert.incident_id).status == "resolved"
-        assert session.scalar(select(Job).filter_by(incident_id=alert.incident_id)).status == "cancelled"
+        job = session.scalar(select(Job).filter_by(incident_id=alert.incident_id))
+        assert (job.status, job.revision) == ("pending", 2)
     firing["alerts"][0]["startsAt"] = resolved["alerts"][0]["endsAt"]
     assert client.post(URL, json=firing).status_code == 200
     assert tuple(a - b for a, b in zip(counts(), before)) == (2, 2, 2, 5)
@@ -176,7 +177,7 @@ def check_payment(bodies: list[dict], firing: int) -> int:
         assert incident.status == ("open" if firing else "resolved")
         assert (incident.resolved_at is None) == bool(firing)
         job = session.scalars(select(Job).filter_by(incident_id=incident.id)).one()
-        assert job.status == ("pending" if firing else "cancelled")
+        assert job.status == "pending"
         return incident.id
 
 

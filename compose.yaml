@@ -17,13 +17,36 @@ services:
   migrate:
     image: devops-agent:local
     build: .
-    command: ["alembic", "upgrade", "head"]
+    command: ["sh", "-ec", "alembic upgrade head && python -m agent.worker.setup"]
     environment:
+      WORKER_PASSWORD: ${WORKER_PASSWORD:?Run scripts/setup.ps1}
+      REVIEWER_PASSWORD: ${REVIEWER_PASSWORD:?Run scripts/setup.ps1}
       AGENT_DB_PASSWORD: ${AGENT_ADMIN_PASSWORD}
       AGENT_DB_USER: postgres
     depends_on:
       agent-db:
         condition: service_healthy
+  worker:
+    image: devops-agent:local
+    command: ["python", "-m", "agent.worker.main"]
+    read_only: true
+    mem_limit: 384m
+    environment:
+      AGENT_DB_USER: agent_worker
+      AGENT_DB_PASSWORD: ${WORKER_PASSWORD}
+      LANGSMITH_TRACING: "false"
+      LANGGRAPH_STRICT_MSGPACK: "true"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+  review:
+    profiles: [tools]
+    image: devops-agent:local
+    read_only: true
+    entrypoint: ["python", "-m", "agent.cli"]
+    environment:
+      AGENT_DB_USER: agent_reviewer
+      AGENT_DB_PASSWORD: ${REVIEWER_PASSWORD}
   intake:
     image: devops-agent:local
     read_only: true
@@ -62,10 +85,16 @@ services:
         python -m pytest integration_tests/migration_check.py -q -o cache_dir=/tmp/pytest-cache
         alembic upgrade head
         alembic check
+        python -m agent.worker.setup
+        python -m pip --no-cache-dir check
         export AGENT_DB_USER=intake AGENT_DB_PASSWORD="$$INTAKE_PASSWORD"
         python -m pytest tests integration_tests -q -o cache_dir=/tmp/pytest-cache
     environment:
       AGENT_DB_HOST: test-db
+      LANGGRAPH_STRICT_MSGPACK: "true"
+      LANGSMITH_TRACING: "false"
+      WORKER_PASSWORD: ${WORKER_PASSWORD}
+      REVIEWER_PASSWORD: ${REVIEWER_PASSWORD}
       AGENT_DB_NAME: agent_test
       INTAKE_PASSWORD: ${AGENT_DB_PASSWORD}
       AGENT_DB_USER: postgres

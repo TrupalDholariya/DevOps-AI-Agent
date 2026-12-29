@@ -7,7 +7,7 @@ function New-AgentSecret {
 }
 $envFile = Join-Path $PSScriptRoot '../.env'
 $tokenFile = Join-Path $PSScriptRoot '../.env.webhook'
-foreach ($name in 'AGENT_DB_PASSWORD','AGENT_ADMIN_PASSWORD') {
+foreach ($name in 'AGENT_DB_PASSWORD','AGENT_ADMIN_PASSWORD','WORKER_PASSWORD','REVIEWER_PASSWORD') {
     if (!(Test-Path $envFile) -or !(Select-String -Path $envFile -Pattern "^$name=" -Quiet)) {
         [IO.File]::AppendAllText($envFile, "`n$name=$(New-AgentSecret)`n")
     }

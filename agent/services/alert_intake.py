@@ -61,9 +61,12 @@ def record_delivery(session: Session, item: NotificationAlert, service: str) -> 
             last_end = session.scalar(select(func.max(Alert.ends_at)).where(linked))
             session.execute(update(Incident).where(Incident.id == alert.incident_id)
                             .values(status="resolved", resolved_at=last_end))
-            session.execute(update(Job).where(Job.incident_id == alert.incident_id,
-                                              Job.status == "pending").values(status="cancelled"))
             event = "incident_resolved"
+
+    # Only a change to the investigation evidence invalidates a proposal.
+    if event in {"alert_attached", "alert_resolved", "incident_resolved"}:
+        session.execute(update(Job).where(Job.incident_id == alert.incident_id)
+                        .values(revision=Job.revision + 1))
 
     session.add(AuditEvent(
         alert_id=alert.id, incident_id=alert.incident_id, event_type=event,

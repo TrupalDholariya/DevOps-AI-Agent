@@ -1,0 +1,404 @@
+"""Real PostgreSQL, separate reviewer/worker connections and process restarts."""
+import json
+import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
+from secrets import token_hex
+from threading import Barrier
+from time import monotonic, sleep
+from typing import Iterator
+
+import pytest
+from psycopg.errors import InsufficientPrivilege
+from pydantic import SecretStr
+
+from agent.cli import decide
+from agent.core.config import Settings
+from agent.db.session import database
+from agent.schemas.alertmanager import Notification
+from agent.services.alert_intake import store
+from agent.worker.db import connect
+from agent.worker.main import run_once
+from agent.worker.queue import DB, LostClaim, claim, heartbeat, locked
+from agent.workflow import graph
+
+
+def role(name: str) -> Settings:
+    return Settings(db_user="agent_" + name,
+                    db_password=SecretStr(os.environ[name.upper() + "_PASSWORD"]))
+
+
+def deliver(key: str, status: str = "firing") -> None:
+    path = Path(f"monitoring/tests/fixtures/alertmanager/payment_HighErrorRate_{status}.json")
+    body = json.loads(path.read_text())
+    body["alerts"][0]["fingerprint"] = key
+    engine = database(Settings())
+    try:
+        store(engine, Notification.model_validate_json(json.dumps(body)))
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture
+def case() -> Iterator[tuple[DB, DB, int, str]]:
+    s = Settings()
+    assert (s.db_host, s.db_name, s.db_user) == ("test-db", "agent_test", "intake")
+    with connect(role("worker")) as db, connect(role("reviewer")) as review:
+        # Intake regression tests leave resolved pending investigations.
+        while run_once(role("worker"), "drain"):
+            pass
+        key = token_hex(8)
+        deliver(key)
+        incident = db.execute("SELECT incident_id FROM alerts WHERE fingerprint=%s",
+                              (key,)).fetchone()["incident_id"]
+        yield db, review, incident, key
+        for row in db.execute("SELECT fingerprint FROM alerts WHERE status='firing'").fetchall():
+            deliver(row["fingerprint"], "resolved")
+
+
+def job(db: DB, incident: int) -> dict:
+    return db.execute("SELECT * FROM jobs WHERE incident_id=%s", (incident,)).fetchone()
+
+
+def process(name: str, *args: str) -> subprocess.CompletedProcess:
+    env = dict(os.environ, AGENT_DB_USER="agent_" + name,
+               AGENT_DB_PASSWORD=os.environ[name.upper() + "_PASSWORD"])
+    return subprocess.run([sys.executable, *args], env=env, timeout=40)
+
+
+def test_restart_and_offline_approval(case: tuple) -> None:
+    db, review, i, key = case
+    for _ in range(2):
+        process("worker", "-m", "agent.worker.main", "--once").check_returncode()
+        assert job(db, i)["status"] == "waiting_approval"
+    deliver(key)  # duplicate should preserve the pending approval
+    process("reviewer", "-m", "agent.cli", "approve", str(i), "--revision", "1").check_returncode()
+    assert not decide(review, i, 1, "reject")
+    assert job(db, i)["executed_version"] is None
+    process("worker", "-m", "agent.worker.main", "--once").check_returncode()
+    row = job(db, i)
+    assert (row["outcome"], row["executed_version"], row["attempts"]) == ("simulated_success", 1, 0)
+    assert not run_once(role("worker"), "idle")
+
+
+def test_two_workers_and_expired_claim(case: tuple) -> None:
+    db, _, i, _key = case
+    barrier = Barrier(2, timeout=10)
+
+    def race(name: str):
+        with connect(role("worker")) as conn:
+            barrier.wait()
+            return claim(conn, name, role("worker"))
+
+    with ThreadPoolExecutor(2) as pool:
+        winners = [c for c in pool.map(race, ["one", "two"]) if c]
+    assert len(winners) == 1 and winners[0].incident == i
+    db.execute("UPDATE jobs SET lease_until=now() WHERE incident_id=%s", (i,))
+    assert run_once(role("worker"), "replacement")
+    assert job(db, i)["attempts"] == 1
+    with pytest.raises(LostClaim), locked(db, winners[0]):
+        pytest.fail("old worker retained ownership")
+
+
+@pytest.mark.parametrize("phase", ["before", "investigation", "waiting", "approved", "execution"])
+def test_recovery(case: tuple, phase: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    db, review, i, key = case
+    worker = role("worker")
+    if phase == "before":
+        deliver(key, "resolved")
+    if phase in {"investigation", "execution"}:
+        @contextmanager
+        def resolve_between_nodes(*args):
+            with locked(*args) as current:
+                yield current
+            if current["steps"] == (1 if phase == "investigation" else 4):
+                deliver(key, "resolved")
+        monkeypatch.setattr(graph, "locked", resolve_between_nodes)
+    assert run_once(worker, "first")
+    if phase in {"waiting", "approved", "execution"}:
+        if phase != "waiting":
+            assert decide(review, i, 1, "approve")
+        if phase != "execution":
+            deliver(key, "resolved")
+        assert run_once(worker, "second")
+    row = job(db, i)
+    assert row["outcome"] == "self_resolved" and row["executed_version"] is None
+    assert row["steps"] >= 5
+
+
+def test_changed_evidence(case: tuple) -> None:
+    db, review, i, key = case
+    worker = role("worker")
+    assert run_once(worker, "first") and decide(review, i, 1, "approve")
+    deliver(token_hex(8))
+    assert run_once(worker, "second")
+    assert job(db, i)["proposal_version"] == 2
+    assert not decide(review, i, 1, "approve")
+    deliver(key, "resolved")
+    assert run_once(worker, "third")
+    row = job(db, i)
+    assert row["proposal_version"] == 3 and row["executed_version"] is None
+    assert decide(review, i, 3, "reject")
+    assert run_once(worker, "last")
+    assert job(db, i)["status"] == "escalated"
+
+
+def test_crash_after_execution_commit(case: tuple) -> None:
+    db, review, i, _ = case
+    assert run_once(role("worker"), "first") and decide(review, i, 1, "approve")
+    # Kill the process after the effect commits, before LangGraph saves its result.
+    crash = """
+import os
+from contextlib import contextmanager
+from agent.workflow import graph
+from agent.worker.queue import locked
+from agent.worker.main import main
+@contextmanager
+def stop(*args):
+    with locked(*args) as row:
+        yield row
+    if row['steps'] == 5:
+        os._exit(77)
+graph.locked = stop
+main()
+"""
+    assert process("worker", "-c", crash, "--once").returncode == 77
+    assert job(db, i)["executed_version"] == 1
+    db.execute("UPDATE jobs SET lease_until=now() WHERE incident_id=%s", (i,))
+    assert run_once(role("worker"), "replacement")
+    assert job(db, i)["outcome"] == "simulated_success"
+    assert db.execute("SELECT count(*) AS n FROM workflow.checkpoints WHERE thread_id=%s",
+                      (f"incident-{i}",)).fetchone()["n"] > 5
+
+
+def test_verification_failure(case: tuple) -> None:
+    db, review, i, _ = case
+    assert run_once(role("worker"), "first") and decide(review, i, 1, "approve")
+    assert run_once(role("worker"), "second", verify_success=False)
+    assert job(db, i)["status"] == "escalated"
+    assert not run_once(role("worker"), "third")
+
+
+@pytest.mark.parametrize("setting", ["step_limit", "total_steps"])
+def test_limits(case: tuple, setting: str) -> None:
+    db, _, i, _ = case
+    assert run_once(role("worker").model_copy(update={setting: 2}), "limited")
+    assert job(db, i)["outcome"] == "step_limit"
+
+
+def test_permissions(case: tuple) -> None:
+    db, review, i, _ = case
+    assert run_once(role("worker"), "first")
+    with pytest.raises(InsufficientPrivilege):
+        decide(db, i, 1, "approve")
+    with pytest.raises(InsufficientPrivilege):
+        review.execute("UPDATE jobs SET status='completed' WHERE incident_id=%s", (i,))
+    with connect(Settings()) as intake, pytest.raises(InsufficientPrivilege):
+        decide(intake, i, 1, "approve")
+
+
+def test_heartbeat_and_recovery_limit(case: tuple) -> None:
+    db, _, i, _ = case
+    worker = role("worker").model_copy(update={"heartbeat_seconds": 0.1, "max_recoveries": 0})
+    with connect(worker) as session:
+        owner = claim(session, "original", worker)
+        assert owner.incident == i
+        initial = job(db, i)["lease_until"]
+        with heartbeat(worker, owner):
+            end = monotonic() + 4
+            while monotonic() < end and job(db, i)["lease_until"] == initial:
+                sleep(0.05)
+            assert job(db, i)["lease_until"] > initial
+        db.execute("UPDATE jobs SET lease_until=now() WHERE incident_id=%s", (i,))
+        assert not run_once(worker, "blocked_by_saver")
+    assert run_once(worker, "replacement")
+    assert job(db, i)["outcome"] == "recovery_limit"
+
+
+def test_late_alert_after_simulated_success(case: tuple) -> None:
+    db, review, i, _ = case
+    worker = role("worker")
+    assert run_once(worker, "first") and decide(review, i, 1, "approve")
+    assert run_once(worker, "execute")
+    deliver(token_hex(8))
+    assert run_once(worker, "revisit")
+    row = job(db, i)
+    assert row["outcome"] == "changed_after_execution" and row["executed_version"] == 1
+    assert not run_once(worker, "idle")
+
+
+def test_crash_between_interrupt_and_queue_update(case: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent.worker import main
+
+    db, review, i, _ = case
+    worker = role("worker")
+    with monkeypatch.context() as patch:
+        def crash(*args: object) -> None:
+            raise RuntimeError("simulated interruption")
+        patch.setattr(main, "release", crash)
+        with pytest.raises(RuntimeError, match="simulated interruption"):
+            run_once(worker, "first")
+    assert job(db, i)["status"] == "running"
+    assert run_once(worker, "replacement")
+    assert job(db, i)["steps"] == 4
+    assert decide(review, i, 1, "approve")
+    assert run_once(worker, "resume")
+    assert job(db, i)["outcome"] == "simulated_success"
+
+
+
+def test_old_approval_cannot_target_recurrence(case: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
+    db, review, i, key = case
+    worker = role("worker")
+    assert run_once(worker, "publish") and decide(review, i, 1, "approve")
+    other = token_hex(8)
+
+    @contextmanager
+    def replace_before_execution(*args):
+        with locked(*args) as row:
+            yield row
+        if row["steps"] == 4:  # approval read, execute has not started
+            deliver(key, "resolved")
+            deliver(other)
+
+    monkeypatch.setattr(graph, "locked", replace_before_execution)
+    assert run_once(worker, "resume")
+    newer = db.execute("SELECT id FROM incidents WHERE service='payment' AND status='open'").fetchone()
+    assert newer["id"] != i
+    assert job(db, i)["outcome"] == "self_resolved"
+    assert job(db, i)["executed_version"] is None
+    assert run_once(worker, "next")
+    assert job(db, newer["id"])["status"] == "waiting_approval"
+    assert job(db, newer["id"])["executed_version"] is None
+
+
+@pytest.mark.parametrize("event", ["approve", "reject", "resolved"])
+def test_event_between_interrupt_and_wait(case: tuple, event: str,
+                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent.worker import main
+
+    db, review, i, key = case
+    real_release = main.release
+
+    def concurrent_event(conn, owner, outcome, version=None):
+        if outcome is None:
+            assert job(db, i)["status"] == "running"
+            if event == "resolved":
+                deliver(key, "resolved")
+            else:
+                assert decide(review, i, version, event)
+        real_release(conn, owner, outcome, version)
+
+    monkeypatch.setattr(main, "release", concurrent_event)
+    assert run_once(role("worker"), "publish")
+    assert job(db, i)["status"] == "waiting_approval"
+    assert run_once(role("worker"), "resume")
+    result = job(db, i)
+    assert result["outcome"] == {"approve": "simulated_success", "reject": "rejected_or_missing",
+                                 "resolved": "self_resolved"}[event]
+    assert result["executed_version"] == (1 if event == "approve" else None)
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_exact_proposal_revision(case: tuple, decision: str) -> None:
+    db, review, i, _ = case
+    worker = role("worker")
+    assert run_once(worker, "first")
+    deliver(token_hex(8))
+    assert not decide(review, i, 2, decision)  # evidence changed, proposal still v1
+    assert run_once(worker, "refresh")
+    args = ("-m", "agent.cli", decision, str(i))
+    assert process("reviewer", *args).returncode == 2
+    for wrong in (1, 3):
+        assert process("reviewer", *args, "--revision", str(wrong)).returncode == 2
+        assert not review.execute(
+            "INSERT INTO approvals(incident_id,revision,decision) VALUES (%s,%s,%s)",
+            (i, wrong, decision)).rowcount
+    assert job(db, i)["status"] == "waiting_approval"
+    process("reviewer", *args, "--revision", "2").check_returncode()
+    assert run_once(worker, "accepted")
+    assert job(db, i)["executed_version"] == (2 if decision == "approve" else None)
+
+
+def test_leases_use_database_time(case: tuple) -> None:
+    db, _, i, _ = case
+    worker = role("worker").model_copy(update={"heartbeat_seconds": 0.1})
+    with connect(worker) as session, session.transaction():
+        # PostgreSQL now() stays fixed at transaction start, unlike the host clock.
+        start = session.execute("SELECT now() AS ts").fetchone()["ts"]
+        session.execute("SELECT pg_sleep(0.05)")
+        owner = claim(session, "clock", worker)
+        row = job(session, i)
+        assert row["heartbeat_at"] == start
+        assert (row["lease_until"] - start).total_seconds() == worker.lease_seconds
+    with heartbeat(worker, owner):
+        deadline = monotonic() + 4
+        while monotonic() < deadline and job(db, i)["heartbeat_at"] == start:
+            sleep(0.05)
+        current = db.execute("""
+            SELECT heartbeat_at > %s AND heartbeat_at <= clock_timestamp()
+              AND lease_until = heartbeat_at + make_interval(secs=>%s) AS valid
+            FROM jobs WHERE incident_id=%s
+        """, (start, worker.lease_seconds, i)).fetchone()
+        assert current["valid"]
+
+
+def test_worker_role(case: tuple) -> None:
+    db, _, i, _ = case
+    identity = db.execute("""
+        SELECT current_user AS name, rolsuper, rolcreaterole, rolcreatedb,
+               has_table_privilege(current_user,'approvals','INSERT') AS can_approve,
+               has_table_privilege(current_user,'alerts','UPDATE') AS can_change_alert
+        FROM pg_roles WHERE rolname=current_user
+    """).fetchone()
+    assert identity == dict(name="agent_worker", rolsuper=False, rolcreaterole=False,
+                            rolcreatedb=False, can_approve=False, can_change_alert=False)
+    with pytest.raises(ValueError, match="agent_worker"):
+        run_once(Settings(db_user="postgres"), "wrong-role")
+    assert run_once(role("worker"), "restricted")
+    assert job(db, i)["status"] == "waiting_approval"
+
+
+def test_webhook_never_runs_graph(case: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi.testclient import TestClient
+    from langgraph.graph.state import CompiledStateGraph
+    from agent.main import app
+
+    db, _, i, key = case
+    calls = []
+
+    def forbidden(*args, **kwargs):
+        calls.append(True)
+        pytest.fail("Webhook attempted to invoke or resume LangGraph")
+
+    def post(client, status, fingerprint):
+        path = Path(f"monitoring/tests/fixtures/alertmanager/payment_HighErrorRate_{status}.json")
+        body = json.loads(path.read_text())
+        body["alerts"][0]["fingerprint"] = fingerprint
+        assert client.post("/webhooks/alertmanager", json=body).status_code == 200
+
+    with TestClient(app) as client:
+        client.headers["Authorization"] = "Bearer " + app.state.token.decode()
+        with monkeypatch.context() as patch:
+            for method in ("invoke", "ainvoke", "stream", "astream"):
+                patch.setattr(CompiledStateGraph, method, forbidden)
+            post(client, "resolved", key)
+            other = token_hex(8)
+            post(client, "firing", other)
+            assert job(db, i)["steps"] == 0
+        worker = role("worker")
+        assert run_once(worker, "resolved") and run_once(worker, "pause")
+        new = db.execute("SELECT incident_id FROM alerts WHERE fingerprint=%s",
+                         (other,)).fetchone()["incident_id"]
+        paused = job(db, new)
+        assert paused["status"] == "waiting_approval"
+        for method in ("invoke", "ainvoke", "stream", "astream"):
+            monkeypatch.setattr(CompiledStateGraph, method, forbidden)
+        post(client, "resolved", other)
+        after = job(db, new)
+        assert after["revision"] > paused["revision"]
+        assert after["status"] == "waiting_approval" and after["steps"] == paused["steps"]
+        assert not calls
