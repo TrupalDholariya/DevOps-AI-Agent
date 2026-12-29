@@ -33,9 +33,9 @@ def main() -> None:
                 parser.error("No matching undecided proposal")
         row = db.execute("""
             SELECT incident_id,status,revision,proposal_version,decision,outcome,
-                   attempts,steps,executed_version,last_error,
+                   attempts,steps,executed_version,last_error,diagnosis_review,
                    CASE WHEN status IN ('running','waiting_approval') AND proposal_version=revision
-                        THEN 'simulate_restart' END AS proposal
+                        THEN proposal_action END AS proposal
             FROM jobs LEFT JOIN approvals USING(incident_id,revision)
             WHERE incident_id=%s
         """, (args.incident,)).fetchone()

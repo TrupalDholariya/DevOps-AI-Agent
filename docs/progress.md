@@ -390,3 +390,136 @@ Mocked tests cover path restrictions and redaction. GitHub is recorded
 as unconfigured in the local run. Pattern matching can miss unfamiliar
 secrets. A failed connection alone cannot distinguish an outage from
 bad credentials. Evidence is diagnostic and cannot authorize an action.
+
+## Milestone 7 — Diagnosis (live evaluation completed, accuracy issues remain)
+
+Added provider-independent diagnosis, a scripted fake, Groq transport,
+strict Pydantic response and citation checks, audited reads from the saved
+MCP snapshot and simulated rollback approval. Migration 0005 records the
+action for the published revision. No dependency changes. Follow the
+[diagnosis instructions](../README.md#milestone-7-diagnosis) to run or resume.
+
+Defaults are three requests, four combined reads or refreshes, 60 seconds and 7,500
+total tokens. Input uses a conservative byte estimate with framing allowance
+and returned usage checks. GPT-OSS uses low reasoning effort and a 768
+completion cap including reasoning. The client reads available rate limit,
+remaining, reset and retry headers. It does not assume an account quota.
+
+Windows passed 56 tests in 3.56 s. Docker passed 98 tests in 18.82 s
+including the unit suite, plus a migration check in 0.39 s. Both suites
+reported the existing OpenTelemetry deprecation warning. Both dependency
+checks and the Alembic schema check passed. Tests used fake responses
+and mocked HTTP, including rate limiting, cutoff, resume, invented
+citations, malicious log instructions and approval for simulated rollback.
+
+Offline replay checked all eight firing snapshots. The outgoing observation
+scan found no known controller markers, expected labels or request IDs.
+Groq openai/gpt-oss-20b completed eight requests at low reasoning effort.
+Headers reported 100 requests per day and 8,000 tokens per minute, ending
+with 92 requests and 3,268 tokens remaining in the respective windows.
+No rate limit responses or truncations. Total input was 4,632 tokens,
+output 1,639 including 980 reasoning tokens. Peak completion was 266/768.
+Re-running skipped all eight. Every cited ID existed in the respective snapshot.
+
+| Incident | Local fault | Grade | Output tokens | Review |
+| --- | --- | --- | ---: | --- |
+| 133 | Bad release | Wrong | 215 | E3 showed product errors. Claimed a diagnosis without establishing the release cause. Recommended escalation. |
+| 134 | Configuration | Correct | 233 | E3 and E10 localized the shipping configuration issue, without isolating the region. Rollback unsupported. |
+| 135 | Payment | Correct | 182 | E2 and E10 showed payment failures. No evidence a restart would cure them. |
+| 136 | Latency | Escalated | 198 | E6 showed slow search without a cause. |
+| 137 | Database | Wrong | 205 | Attributed the outage to E7 permission errors. E3 showed the database had exited. |
+| 138 | Crash | Escalated | 167 | No citations. Exit alone did not explain the cause. |
+| 139 | Memory | Escalated | 266 | No citations. Missed 88.86% memory usage. |
+| 140 | Restarts | Escalated | 173 | No citations. Missed three observed restarts. |
+
+Grades assess the fault category separately from the proposed action.
+Two wrong assertions prevent acceptance. The live replay had snapshot
+access only. After replay the worker gained audited refreshes of visible
+observations via fixed Docker, metrics and database reads. The four-call
+limit, replay isolation and checkpointing were tested with fake responses
+and mocked MCP transport. No live Groq-to-MCP round trip was attempted.
+
+Assess wrong asserted causes first, including assertions paired with
+escalation. Count honest abstentions separately from technical failures.
+Matching an ID cannot prove causal support. Logs may be historical and
+pattern-based filtering can miss unfamiliar secrets. The Docker tests
+used the isolated test database. The existing demo stack was left on its
+running version. No live remediation or external escalation was added.
+
+### Milestone 7 improvement, step 1 — Offline validation
+
+Built the worker fact conversion, action policy and escalation observations.
+See [offline commands](../README.md#milestone-7-diagnosis). Each revision keeps
+its raw evidence. The review includes model output, the backend decision,
+important evidence IDs, observations and any rejection reason. Migration
+0006 restricts review data to the worker and reviewer among application roles.
+The worker compares the target, rollback image and review with the published
+decision and rechecks evidence age before simulated execution.
+
+The original eight results remain unchanged. A read-only check of saved
+checkpoints confirmed the following facts without invoking any model.
+
+| Incident | Fact verified |
+| --- | --- |
+| 137 | Database exited. Both permission errors predated the alert by 355.466 seconds. |
+| 139 | Memory was 88.86% of the container limit, above 80%. |
+| 140 | Three process-start changes in 120 seconds, separate from Docker's counter. |
+
+The final Windows run passed 102 tests in 6.55 s. Docker passed 148 tests
+including unit tests in 28.18 s and a separate migration check in 0.55 s.
+Alembic reported no drift. Both dependency checks passed. The existing
+OpenTelemetry deprecation warning remains. Negative tests admitted zero
+unsupported actions and zero invented evidence IDs. Integration tests
+covered the approval target, reviewer access, intake denial, rejected
+recommendations, invalid model output and a verified simulated rollback.
+The isolated test database was used. No deployment to the running demo.
+
+Limits and next step
+
+- Docker state expires after 120 seconds. There is no independent hang
+  detector. Suspected hangs without direct unhealthy state escalate.
+- Rollback uses only verified running image samples and route error changes
+  within this revision and 30 minutes. There is no deployment history table.
+  Older checkpoints may lack observation times or a verified previous image.
+- Only retained log lines are classified. Unknown timestamps stay unknown.
+  Alert start is a reference time and can be later than the underlying issue.
+- No Groq calls, held-out case design or access, or changes to baseline
+  evaluation results. Step 2 requires approval. The existing replay script
+  still uses the baseline evidence format. Freeze the improved code and
+  prompt before reading any separate test-only inputs. Run at least three
+  repetitions per case and report wrong confident diagnoses as a rate.
+  Zero unsupported actions admitted and zero invented IDs accepted remain
+  pass conditions. Live results for the improved worker are unknown.
+
+### Milestone 7 step 1 — Delayed approval and rollback feasibility
+
+The ten-minute approval regression initially failed with no execution
+because the worker only rechecked the age of the saved Docker state.
+The worker now requests a fresh read-only target inspection after approval.
+It compares container and image IDs, lifecycle timestamps, health, exit
+state and restart count with the published review. Rollback also requires
+the same failing routes from a fresh metrics read. These are backend reads
+outside the job lock. The final transaction rechecks the approval and job
+revision, and records the comparison in approval_rechecked.
+
+With a simulated ten-minute clock advance, unchanged restart and rollback
+proposals reached simulated_success. A changed service, instance, process,
+image or failure state could not reuse the approval. Eligible replacements
+required revision 2. Failed reads, recovery and concurrent resolution
+executed nothing. The regression tests use real PostgreSQL and LangGraph
+with mocked MCP responses. A proxy test checks the single Docker inspect
+response shape. The running demo was not upgraded.
+
+A read-only replay of incident 133's real firing checkpoint found E3
+at 100% product-route errors and E7 at shopkart:v2. An explicit rollback
+proposal citing both was rejected for lack of a previous deployed image.
+A separate test verifies that repeated current samples or the old image
+alone are insufficient. Adding a verified pre-deployment error window,
+the previous running image and a timed new running image allowed the
+synthetic case. See the [proposed capture hook](../README.md#rollback-evidence-gap).
+No deployment table or hook was added. No Step 2 or Groq run.
+
+The final Windows run passed 104 tests in 2.94 s. The Docker suite passed
+161 tests in 32.80 s plus one migration check in 0.47 s. The suites overlap.
+Both reported the existing OpenTelemetry warning. Alembic and dependency
+checks passed. Reproduce with the [offline commands](../README.md#milestone-7-diagnosis).

@@ -50,6 +50,8 @@ class Alert(Base):
 
 class Job(Base):
     __tablename__ = "jobs"
+    # Intake inserts jobs but cannot request the worker's review via RETURNING.
+    __mapper_args__ = {"eager_defaults": False}
     __table_args__ = (
         CheckConstraint("status IN ('pending','cancelled','running','waiting_approval',"
                         "'completed','escalated')"),
@@ -63,6 +65,8 @@ class Job(Base):
     revision: Mapped[int] = mapped_column(server_default="1")
     # Leave worker-owned fields out of restricted intake INSERT statements.
     proposal_version: Mapped[int | None] = mapped_column(server_default=FetchedValue())
+    proposal_action: Mapped[str | None] = mapped_column(server_default=FetchedValue())
+    diagnosis_review: Mapped[dict | None] = mapped_column(JSONB, deferred=True, server_default=FetchedValue())
     steps: Mapped[int] = mapped_column(server_default="0")
     worker_id: Mapped[str | None] = mapped_column(server_default=FetchedValue())
     claim_token: Mapped[str | None] = mapped_column(server_default=FetchedValue())

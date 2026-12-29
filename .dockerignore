@@ -4,6 +4,8 @@
 !alembic.ini
 !migrations/**
 !tests/**
+!scripts/evaluate_diagnosis.py
 !integration_tests/**
 !monitoring/tests/fixtures/**
+!monitoring/prometheus/alerts.yml
 **/__pycache__

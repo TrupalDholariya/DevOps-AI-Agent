@@ -1,7 +1,10 @@
 """No external actions. All decisions are re-read from PostgreSQL."""
 import asyncio
 import os
+import time
+from datetime import datetime, timezone
 from typing import TypedDict
+from psycopg.types.json import Jsonb
 
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import END, START, StateGraph
@@ -9,6 +12,12 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, interrupt
 
 from agent.worker.queue import DB, Claim, audit, locked
+from agent.diagnosis.action_policy import review
+from agent.diagnosis.facts import normalize
+from agent.diagnosis.groq import Groq, Quota
+from agent.diagnosis.provider import Fake, Options, Reply
+from agent.diagnosis.service import Diagnosis, fallback, investigate
+from .preflight import bind_proposal, binding, sample_after_approval
 
 
 class State(TypedDict, total=False):
@@ -18,7 +27,8 @@ class State(TypedDict, total=False):
     alerts: list[dict]
     evidence: list[dict]
     root_cause: str | None
-    diagnosis: str
+    diagnosis: dict
+    assessment: dict
     proposal: str | None
     outcome: str
 
@@ -28,11 +38,15 @@ def build(db: DB, owner: Claim, saver: PostgresSaver, limit: int,
     def collect(state: State) -> dict:
         with locked(db, owner, limit) as job:
             alerts = db.execute("""
-                SELECT id,status,raw_payload->'labels' AS labels FROM alerts
+                SELECT id,status,raw_payload->'labels' AS labels, starts_at, ends_at FROM alerts
                 WHERE incident_id=%s ORDER BY id
             """, (owner.incident,)).fetchall()
             if not alerts:
                 raise ValueError("No evidence for incident")
+            for alert in alerts:
+                for field in ("starts_at", "ends_at"):
+                    if alert[field]:
+                        alert[field] = alert[field].astimezone(timezone.utc).isoformat()
         evidence = []
         if os.getenv("MCP_ENABLED") == "1":
             from agent.evidence.client import collect as gather
@@ -41,13 +55,74 @@ def build(db: DB, owner: Claim, saver: PostgresSaver, limit: int,
                     evidence=evidence)
 
     def diagnose(state: State) -> dict:
-        with locked(db, owner, limit):
-            return dict(root_cause=None, diagnosis="Placeholder. Cause unconfirmed.")
+        revision = state["revision"]
+        mode = os.getenv("MODEL_PROVIDER", "disabled")
+        options = Options()
+        started = time.monotonic()
+        with locked(db, owner, limit) as job:
+            if job["revision"] != revision or job["incident_status"] == "resolved":
+                return dict(root_cause=None, diagnosis=fallback("inactive").model_dump(), assessment={})
+            audit(db, owner, "diagnosis_started", revision=revision, provider=mode,
+                  model=options.model_name if mode == "groq" else None)
+
+        def record(event: dict) -> None:
+            with locked(db, owner):
+                audit(db, owner, "diagnosis_call", revision=revision, details=event)
+
+        rows = list(state["evidence"])
+        start = min((a["starts_at"] for a in state["alerts"] if a.get("starts_at")), default=None)
+        evidence = normalize(rows, revision, start)
+
+        async def refresh(key: str, remaining: float) -> dict:
+            from agent.evidence.client import collect as gather
+
+            with locked(db, owner) as current:
+                if current["revision"] != revision or current["incident_status"] != "open":
+                    return {}
+            original = rows[int(key[1:]) - 1]
+            request = original["source"], original["arguments"]
+            rows.extend(await gather(db, owner, revision, current["service"],
+                                     refresh=request, seconds=remaining))
+            new_id = f"E{len(rows)}"
+            data = normalize(rows, revision, start)
+            if new_id not in data or data[new_id].get("unavailable"):
+                return {}
+            return {new_id: data[new_id]}
+
+        result = fallback("provider_disabled")
+        if mode == "fake":
+            sample = fallback("offline")
+            for key, fact in evidence.items():
+                if fact["kind"] == "status" and not fact.get("unavailable"):
+                    sample = Diagnosis(status="diagnosed", root_cause="Simulated incident",
+                                       evidence_for=[key], evidence_against=[],
+                                       proposed_action="restart", target_service=fact["target"],
+                                       reasoning_summary="Offline simulation")
+                    break
+            provider = Fake(Reply(sample.model_dump_json()))
+        elif mode == "groq":
+            provider = Groq(options, Quota())
+        if mode in ("fake", "groq"):
+            reader = refresh if os.getenv("MCP_ENABLED") == "1" else None
+            result = asyncio.run(investigate(provider, evidence, options, record, reader))
+        now = datetime.now(timezone.utc)
+        assessment = review(result, normalize(rows, revision, start), rows, now)
+        bind_proposal(assessment, rows, revision, now)
+        assessment.update(revision=revision, model=result.model_dump())
+        with locked(db, owner):
+            audit(db, owner, "diagnosis_finished", revision=revision,
+                  duration_ms=int((time.monotonic() - started) * 1000),
+                  action=assessment["action"], model_action=result.proposed_action, status=result.status,
+                  supporting=result.evidence_for, opposing=result.evidence_against,
+                  reason=assessment["reason"], target=assessment["target"])
+        return dict(root_cause=result.root_cause, diagnosis=result.model_dump(), evidence=rows,
+                    assessment=assessment)
 
     def propose(state: State) -> dict:
         with locked(db, owner, limit):
             active = any(a["status"] == "firing" for a in state["alerts"])
-            return dict(proposal="simulate_restart" if active else None)
+            action = state.get("assessment", {}).get("action")
+            return dict(proposal="simulate_" + action if active and action in ("restart", "rollback") else None)
 
     def gate(state: State) -> Command:
         with locked(db, owner, limit) as job:
@@ -58,20 +133,26 @@ def build(db: DB, owner: Claim, saver: PostgresSaver, limit: int,
                                                         "proposal": None})
             if job["incident_status"] == "resolved":
                 return Command(goto="close", update={"proposal": None, "outcome": "self_resolved"})
-            if not state["proposal"]:
-                return Command(goto="escalate", update={"outcome": "inconsistent_evidence"})
+            assessment = state.get("assessment")
+            if not state["proposal"] or not assessment:
+                db.execute("UPDATE jobs SET diagnosis_review=%s WHERE incident_id=%s",
+                           (Jsonb(assessment), owner.incident))
+                return Command(goto="escalate", update={"outcome": "diagnosis_escalated"})
             # Publish before interrupt so a concurrent decision survives queue release.
             if job["proposal_version"] != state["revision"]:
-                db.execute("UPDATE jobs SET proposal_version=revision WHERE incident_id=%s",
-                           (owner.incident,))
+                db.execute("""UPDATE jobs SET proposal_version=revision, proposal_action=%s,
+                           diagnosis_review=%s WHERE incident_id=%s""",
+                           (state["proposal"], Jsonb(assessment), owner.incident))
                 audit(db, owner, "approval_requested", revision=state["revision"],
-                      action=state["proposal"])
+                      action=state["proposal"], target=assessment["target"], image=assessment["rollback_image"])
+            elif job["proposal_action"] != state["proposal"] or job["diagnosis_review"] != assessment:
+                return Command(goto="escalate", update={"outcome": "proposal_changed"})
             return Command(goto="approval")
 
     def approval(state: State) -> Command:
         # This node restarts on resume. Never hold a transaction across interrupt().
         interrupt({"incident": owner.incident, "revision": state["revision"],
-                   "proposal": state["proposal"]})
+                   "proposal": state["proposal"], "assessment": state.get("assessment")})
         with locked(db, owner, limit) as job:
             if job["revision"] != state["revision"] or job["incident_status"] == "resolved":
                 return Command(goto="collect")
@@ -80,6 +161,8 @@ def build(db: DB, owner: Claim, saver: PostgresSaver, limit: int,
             return Command(goto="execute")
 
     def execute(state: State) -> Command:
+        fresh = (asyncio.run(sample_after_approval(db, owner, state))
+                 if os.getenv("MCP_ENABLED") == "1" else [])
         with locked(db, owner, limit) as job:
             # The execution record and audit event commit together. On replay,
             # continue verification even if intake changed after execution.
@@ -88,12 +171,27 @@ def build(db: DB, owner: Claim, saver: PostgresSaver, limit: int,
             if job["revision"] != state["revision"] or job["incident_status"] == "resolved":
                 return Command(goto="collect")
             if (job["decision"] != "approve" or job["proposal_version"] != state["revision"]
-                    or state["proposal"] != "simulate_restart"):
+                    or state["proposal"] != job["proposal_action"]
+                    or not state.get("assessment") or job["diagnosis_review"] != state["assessment"]
+                    or state["proposal"] not in ("simulate_restart", "simulate_rollback")):
                 return Command(goto="escalate", update={"outcome": "invalid_approval"})
+            approved = state["assessment"]
+            current = binding(fresh, approved["target"], state["revision"], datetime.now(timezone.utc),
+                              approved["action"] == "rollback")
+            audit(db, owner, "approval_rechecked", revision=state["revision"], current=current,
+                  observed_at=[r["observed_at"] for r in fresh])
+            if not current or not approved.get("expected"):
+                return Command(goto="escalate", update={"outcome": "live_check_unavailable"})
+            if current != approved["expected"]:
+                db.execute("UPDATE jobs SET revision=revision+1 WHERE incident_id=%s", (owner.incident,))
+                audit(db, owner, "approval_invalidated", revision=state["revision"],
+                      reason="live_evidence_changed")
+                return Command(goto="collect", update={"proposal": None})
             db.execute("UPDATE jobs SET executed_version=revision WHERE incident_id=%s",
                        (owner.incident,))
             audit(db, owner, "simulated_execution", revision=state["revision"],
-                  action=state["proposal"])
+                  action=state["proposal"], target=state["assessment"]["target"],
+                  image=state["assessment"]["rollback_image"])
             return Command(goto="verify")
 
     def verify(state: State) -> Command:

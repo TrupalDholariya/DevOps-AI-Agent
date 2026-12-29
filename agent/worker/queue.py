@@ -128,7 +128,7 @@ def release(db: DB, owner: Claim, outcome: str | None, version: int | None = Non
         if outcome is None:
             status = "waiting_approval"
             if job["proposal_version"] != version:
-                audit(db, owner, "approval_requested", revision=version, action="simulate_restart")
+                raise ValueError("Missing published proposal")
         else:
             status = "completed" if outcome in ("self_resolved", "simulated_success") else "escalated"
             audit(db, owner, "workflow_" + status, outcome=outcome)

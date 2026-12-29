@@ -5,6 +5,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from secrets import token_hex
 from threading import Barrier
@@ -24,6 +25,14 @@ from agent.worker.db import connect
 from agent.worker.main import run_once
 from agent.worker.queue import DB, LostClaim, claim, heartbeat, locked
 from agent.workflow import graph
+from agent.evidence import client as mcp
+
+
+async def offline_state(source: str, args: dict) -> dict:
+    if source == "docker" and args["kind"] == "status":
+        return {"status": "ok", "data": {"status": "exited", "id": "sha256:" + "b"*64,
+                "container_id": "c"*64, "started_at": "2025-01-01T00:00:00Z"}}
+    return {"status": "failed"}
 
 
 def role(name: str) -> Settings:
@@ -43,7 +52,9 @@ def deliver(key: str, status: str = "firing") -> None:
 
 
 @pytest.fixture
-def case() -> Iterator[tuple[DB, DB, int, str]]:
+def case(monkeypatch) -> Iterator[tuple[DB, DB, int, str]]:
+    monkeypatch.setenv("MCP_ENABLED", "1")
+    monkeypatch.setattr(mcp, "invoke", offline_state)
     s = Settings()
     assert (s.db_host, s.db_name, s.db_user) == ("test-db", "agent_test", "intake")
     with connect(role("worker")) as db, connect(role("reviewer")) as review:
@@ -63,6 +74,271 @@ def job(db: DB, incident: int) -> dict:
     return db.execute("SELECT * FROM jobs WHERE incident_id=%s", (incident,)).fetchone()
 
 
+def ten_minutes_later(monkeypatch):
+    class Later(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(minutes=10)
+
+    monkeypatch.setattr(graph, "datetime", Later)
+    monkeypatch.setattr(mcp, "datetime", Later)
+
+
+def test_ten_minute_approval_refreshes_unchanged_failure(case, monkeypatch):
+    db, reviewer, i, _ = case
+    calls = []
+
+    async def read(source, args):
+        calls.append((source, args))
+        return await offline_state(source, args)
+
+    monkeypatch.setattr(mcp, "invoke", read)
+    assert run_once(role("worker"), "publish")
+    calls.clear()
+
+    ten_minutes_later(monkeypatch)
+    assert decide(reviewer, i, 1, "approve")
+    assert run_once(role("worker"), "resume")
+    row = job(db, i)
+    assert (row["executed_version"], row["outcome"]) == (1, "simulated_success")
+    assert ("docker", {"service": "payment", "kind": "status"}) in calls
+
+
+@pytest.mark.parametrize("change", [
+    {"status": "running", "health": "unhealthy"},
+    {"container_id": "d"*64},
+    {"id": "sha256:" + "e"*64},
+    {"started_at": "2025-01-02T00:00:00Z"},
+])
+def test_live_change_needs_another_approval(case, monkeypatch, change):
+    db, reviewer, i, _ = case
+    assert run_once(role("worker"), "publish")
+
+    async def changed(source, args):
+        result = await offline_state(source, args)
+        if "data" in result:
+            result["data"].update(change)
+        return result
+
+    monkeypatch.setattr(mcp, "invoke", changed)
+    assert decide(reviewer, i, 1, "approve")
+    assert run_once(role("worker"), "recheck")
+    row = job(db, i)
+    assert row["status"] == "waiting_approval" and row["executed_version"] is None
+    assert row["revision"] == row["proposal_version"] == 2
+    assert not decide(reviewer, i, 1, "approve")
+    assert decide(reviewer, i, 2, "approve")
+    assert run_once(role("worker"), "second-approval")
+    assert job(db, i)["executed_version"] == 2
+
+
+def test_reassessment_cannot_transfer_approval_between_services(case, monkeypatch):
+    db, reviewer, i, _ = case
+    assert run_once(role("worker"), "publish")
+    assert job(db, i)["diagnosis_review"]["target"] == "payment"
+    assert decide(reviewer, i, 1, "approve")
+
+    async def changed(source, args):
+        result = await offline_state(source, args)
+        if "data" in result and args["service"] == "payment":
+            result["data"].update(status="running", health="healthy")
+        return result
+
+    monkeypatch.setattr(mcp, "invoke", changed)
+    monkeypatch.setattr(mcp, "plan", lambda _: [
+        ("docker", {"service": target, "kind": "status"}) for target in ("api", "payment")])
+    assert run_once(role("worker"), "reassess")
+    revised = job(db, i)
+    assert revised["diagnosis_review"]["target"] == "api"
+    assert revised["status"] == "waiting_approval" and revised["executed_version"] is None
+    assert decide(reviewer, i, 2, "approve")
+    assert run_once(role("worker"), "resume")
+    assert job(db, i)["executed_version"] == 2
+
+
+@pytest.mark.parametrize("outcome", ["unavailable", "healthy", "resolved"])
+def test_live_check_cannot_execute_on_failed_read_or_recovery(case, monkeypatch, outcome):
+    db, reviewer, i, key = case
+    assert run_once(role("worker"), "publish")
+    assert decide(reviewer, i, 1, "approve")
+
+    async def recheck(source, args):
+        if outcome == "unavailable":
+            return {"status": "failed"}
+        result = await offline_state(source, args)
+        if "data" in result:
+            if outcome == "resolved":
+                deliver(key, "resolved")
+            else:
+                result["data"].update(status="running", health="healthy")
+        return result
+
+    monkeypatch.setattr(mcp, "invoke", recheck)
+    assert run_once(role("worker"), "recheck")
+    row = job(db, i)
+    assert row["executed_version"] is None
+    assert row["outcome"] == {"healthy": "diagnosis_escalated", "resolved": "self_resolved",
+                              "unavailable": "live_check_unavailable"}[outcome]
+
+
+@pytest.mark.parametrize("live_rate", [1, 0, None])
+def test_diagnosis_rollback_requires_exact_approval(case: tuple, monkeypatch, live_rate) -> None:
+    db, review, i, _ = case
+    fake = graph.Fake
+    now = datetime.now(timezone.utc)
+    collect = mcp.collect
+    reads = []
+
+    async def live(source, args):
+        reads.append(source)
+        if source == "metrics" and args["metric"] == "error_rate":
+            if live_rate is None:
+                return {"status": "failed"}
+            return {"status": "ok", "data": {"error_rate": [{"route": "/x", "value": live_rate}]}}
+        result = await offline_state(source, args)
+        if "data" in result:
+            result["data"].update(status="running", started_at=(now - timedelta(seconds=40)).isoformat())
+        return result
+
+    async def samples(db, owner, revision, service):
+        rows = []
+        for age, image, rate in [(65, "a", 0), (35, "b", 1)]:
+            for source, args, data, offset in [
+                ("docker", {"kind": "image"}, {"image": image, "id": "sha256:" + image * 64,
+                 "running": True, "started_at": (now - timedelta(seconds=age+5)).isoformat()}, 0),
+                ("metrics", {"metric": "error_rate"}, {"error_rate": [{"route": "/x", "value": rate}]},
+                 -1 if rate == 0 else 31),
+            ]:
+                rows.append(dict(source=source, arguments=dict(service=service, **args), data=data,
+                                 status="ok", revision=revision,
+                                 observed_at=(now - timedelta(seconds=age-offset)).isoformat()))
+        status = await live("docker", {"service": service, "kind": "status"})
+        rows.append(dict(source="docker", arguments={"service": service, "kind": "status"},
+                         revision=revision, observed_at=now.isoformat(), **status))
+        return rows
+
+    monkeypatch.setattr(mcp, "collect", samples)
+    response = graph.Diagnosis(status="diagnosed", root_cause="Release regression",
+                               evidence_for=["E1", "E2", "E3", "E4"], target_service="payment",
+                               evidence_against=[], proposed_action="rollback",
+                               reasoning_summary="Offline simulation")
+    monkeypatch.setattr(graph, "Fake", lambda *_: fake(graph.Reply(response.model_dump_json())))
+    assert run_once(role("worker"), "rollback")
+    row = job(db, i)
+    assert row["proposal_action"] == "simulate_rollback" and row["executed_version"] is None
+    assert row["diagnosis_review"]["rollback_image"] == "sha256:" + "a"*64
+    assert not decide(review, i, 2, "approve")
+    reads.clear()
+    # A new revision has different evidence IDs. Use its own offline response.
+    monkeypatch.setattr(graph, "Fake", fake)
+    monkeypatch.setattr(mcp, "collect", collect)
+    monkeypatch.setattr(mcp, "invoke", live)
+    ten_minutes_later(monkeypatch)
+    assert decide(review, i, 1, "approve")
+    assert run_once(role("worker"), "rollback")
+    assert reads[:2] == ["metrics", "docker"]
+    if live_rate == 1:
+        assert reads == ["metrics", "docker"]
+        assert job(db, i)["outcome"] == "simulated_success"
+    else:
+        row = job(db, i)
+        assert row["executed_version"] is None and row["status"] == "escalated"
+        if live_rate == 0:
+            assert row["revision"] == 2 and row["outcome"] == "diagnosis_escalated"
+        else:
+            assert row["outcome"] == "live_check_unavailable"
+
+
+def test_invalid_diagnosis_never_reaches_approval(case: tuple, monkeypatch) -> None:
+    db, review, i, _ = case
+    fake = graph.Fake(graph.Reply("{}"), graph.Reply("{}"))
+    monkeypatch.setattr(graph, "Fake", lambda *_: fake)
+    assert run_once(role("worker"), "invalid")
+    row = job(db, i)
+    assert row["status"] == "escalated" and row["executed_version"] is None
+    assert row["diagnosis_review"]["reason"] == "invalid_output"
+    assert row["diagnosis_review"]["observations"]["E1"]["important"]
+    assert not decide(review, i, 1, "approve")
+
+
+@pytest.mark.parametrize("action", ["restart", "rollback"])
+def test_unsupported_recommendation_is_visible_but_not_approvable(case, monkeypatch, action):
+    db, reviewer, i, _ = case
+
+    async def invoke(source, args):
+        if source == "docker" and args["kind"] == "status":
+            return {"status": "ok", "data": {"status": "running", "health": "healthy"}}
+        if source == "metrics" and args["metric"] == "memory":
+            return {"status": "ok", "data": {"memory": [{"route": "", "value": "0.9"}]}}
+        return {"status": "failed"}
+
+    monkeypatch.setattr(mcp, "invoke", invoke)
+    response = graph.Diagnosis(status="diagnosed", root_cause="Simulated assertion",
+                               evidence_for=["E1"], evidence_against=[], proposed_action=action,
+                               target_service="payment", reasoning_summary="Offline simulation")
+    fake = graph.Fake(graph.Reply(response.model_dump_json()))
+    monkeypatch.setattr(graph, "Fake", lambda *_: fake)
+    assert run_once(role("worker"), "policy")
+    row = job(reviewer, i)
+    decision = row["diagnosis_review"]
+    assert row["status"] == "escalated" and row["proposal_version"] is None
+    assert decision["action"] == "escalate" and decision["model"]["proposed_action"] == action
+    assert any(f.get("data", {}).get("percent_of_container_limit") == 90
+               for f in decision["observations"].values())
+    assert not decide(reviewer, i, 1, "approve")
+    assert job(db, i)["executed_version"] is None
+
+
+def test_changed_target_cannot_use_approval(case):
+    db, reviewer, i, _ = case
+    assert run_once(role("worker"), "publish")
+    assert job(reviewer, i)["diagnosis_review"]["target"] == "payment"
+    assert decide(reviewer, i, 1, "approve")
+    db.execute("""UPDATE jobs SET diagnosis_review=jsonb_set(diagnosis_review,'{target}','"api"')
+                  WHERE incident_id=%s""", (i,))
+    assert run_once(role("worker"), "resume")
+    row = job(db, i)
+    assert row["outcome"] == "invalid_approval" and row["executed_version"] is None
+
+
+def test_intake_cannot_read_diagnosis_review(case):
+    with connect(Settings()) as intake, pytest.raises(InsufficientPrivilege):
+        intake.execute("SELECT diagnosis_review FROM jobs LIMIT 1")
+
+
+def test_model_refresh_calls_mcp_and_checkpoints_new_citation(case: tuple, monkeypatch) -> None:
+    from langgraph.checkpoint.postgres import PostgresSaver
+    from agent.evidence import client
+
+    db, _, incident, _ = case
+    calls = []
+    request = ("docker", {"service": "api", "kind": "status"})
+
+    async def invoke(source: str, args: dict) -> dict:
+        calls.append((source, args))
+        result = await offline_state(source, args)
+        result["data"]["status"] = "running" if len(calls) == 1 else "exited"
+        return result
+
+    response = graph.Diagnosis(status="diagnosed", root_cause="Process exited",
+                               target_service="api",
+                               evidence_for=["E2"], evidence_against=["E1"],
+                               proposed_action="restart", reasoning_summary="New status")
+    fake = graph.Fake(graph.Reply('{"refresh":["E1"]}'), graph.Reply(response.model_dump_json()))
+    monkeypatch.setattr(graph, "Fake", lambda *_: fake)
+    monkeypatch.setenv("MCP_ENABLED", "1")
+    monkeypatch.setattr(client, "plan", lambda _: [request])
+    monkeypatch.setattr(client, "invoke", invoke)
+    assert run_once(role("worker"), "refresh")
+    assert calls == [request, request]
+    assert "exited" in fake.requests[1][1]
+    config = {"configurable": {"thread_id": f"incident-{incident}"}}
+    state = PostgresSaver(db).get(config)["channel_values"]
+    assert state["diagnosis"]["evidence_for"] == ["E2"]
+    assert state["evidence"][1]["data"]["status"] == "exited"
+    assert job(db, incident)["status"] == "waiting_approval"
+
+
 def test_planted_secrets_absent_from_checkpoints_and_audit(case: tuple, monkeypatch) -> None:
     from langgraph.checkpoint.postgres import PostgresSaver
     from agent.evidence import client
@@ -75,7 +351,9 @@ def test_planted_secrets_absent_from_checkpoints_and_audit(case: tuple, monkeypa
             raise ValueError("password=" + planted[0])
         if source == "github":
             return {"status": "ok", "data": [{"sha": planted[1], "message": "token=" + planted[2]}]}
-        return {"status": "ok", "data": {"logs": "sample line\nAuthorization: Bearer " + planted[3],
+        return {"status": "ok", "data": {"status": "exited", "id": "sha256:" + "b"*64,
+                                          "container_id": "c"*64, "started_at": "2025-01-01T00:00:00Z",
+                                          "logs": "sample line\nAuthorization: Bearer " + planted[3],
                                           "nested": [{"password": planted[4]}]}}
 
     monkeypatch.setenv("MCP_ENABLED", "1")
@@ -98,6 +376,11 @@ def test_planted_secrets_absent_from_checkpoints_and_audit(case: tuple, monkeypa
 def process(name: str, *args: str) -> subprocess.CompletedProcess:
     env = dict(os.environ, AGENT_DB_USER="agent_" + name,
                AGENT_DB_PASSWORD=os.environ[name.upper() + "_PASSWORD"])
+    if name == "worker" and args[:2] == ("-m", "agent.worker.main"):
+        # Child processes do not inherit pytest's mocked MCP transport.
+        bootstrap = ("from integration_tests.test_workflow import mcp, offline_state; "
+                     "mcp.invoke = offline_state; from agent.worker.main import main; main()")
+        args = ("-c", bootstrap, *args[2:])
     return subprocess.run([sys.executable, *args], env=env, timeout=40)
 
 
@@ -188,6 +471,8 @@ from contextlib import contextmanager
 from agent.workflow import graph
 from agent.worker.queue import locked
 from agent.worker.main import main
+from integration_tests.test_workflow import mcp, offline_state
+mcp.invoke = offline_state
 @contextmanager
 def stop(*args):
     with locked(*args) as row:

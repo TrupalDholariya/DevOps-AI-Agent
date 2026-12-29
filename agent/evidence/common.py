@@ -32,6 +32,8 @@ def scrub(value: Any) -> Any:
         for key, item in value.items():
             if SENSITIVE.search(key):
                 result["[REDACTED]"] = "[REDACTED]"
+            elif key == "container_id":
+                result[key] = item if re.fullmatch("[a-f0-9]{64}", str(item)) else "[REDACTED]"
             elif key in ("sha", "id"):
                 pattern = "[a-f0-9]{40}" if key == "sha" else "sha256:[a-f0-9]{64}"
                 result[key] = item if re.fullmatch(pattern, str(item)) else "[REDACTED]"

@@ -7,7 +7,9 @@ COPY alembic.ini .
 COPY migrations migrations
 COPY agent agent
 COPY tests tests
+COPY scripts/evaluate_diagnosis.py scripts/
 COPY integration_tests integration_tests
 COPY monitoring/tests/fixtures monitoring/tests/fixtures
+COPY monitoring/prometheus/alerts.yml monitoring/prometheus/alerts.yml
 USER 10001
 CMD ["python","-m","uvicorn","agent.main:app","--host","0.0.0.0","--no-access-log"]

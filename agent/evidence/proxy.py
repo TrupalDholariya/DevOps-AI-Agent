@@ -36,9 +36,12 @@ async def inspect(service: Service, kind: str) -> dict:
             raw = await read(c, f"/containers/{info['Id']}/logs?stdout=1&stderr=1&tail=100")
             return {"logs": unpack(raw)}
         if kind == "image":
-            return {"image": clean(info["Config"]["Image"]), "id": info["Image"]}
+            return {"image": clean(info["Config"]["Image"]), "id": info["Image"],
+                    "running": info["State"]["Running"], "started_at": info["State"]["StartedAt"]}
         state = info["State"]
         return {"status": state["Status"], "exit": state["ExitCode"], "oom": state["OOMKilled"],
+                "container_id": info["Id"], "id": info["Image"], "started_at": state["StartedAt"],
+                "finished_at": state["FinishedAt"],
                 "health": state.get("Health", {}).get("Status"), "restarts": info["RestartCount"]}
 
 

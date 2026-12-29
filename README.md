@@ -229,3 +229,98 @@ and a 64 KiB budget per collection including reserved metadata space.
 Pattern-based redaction cannot guarantee removal of arbitrary secrets.
 Use only the local demo. The proxy is trusted because its process can
 access the Docker socket. Do not publish these internal services.
+
+## Milestone 7 diagnosis
+
+The normal Compose worker defaults to disabled diagnosis and escalates active
+incidents. MODEL_PROVIDER=fake exercises offline workflow plumbing. It still
+requires supporting observations for every simulated proposal. Older demos
+that assume every alert pauses for approval can now escalate. Rebuild and
+upgrade with docker compose --profile evidence up -d --build before using
+the updated worker. Migration 0005 binds the reviewer display and execution
+check to the same simulated action. Migration 0006 adds a restricted
+diagnosis_review field. Previously published actions without a validated
+review cannot execute. The reviewer status command shows the original
+recommendation, validated action, service, important_ids, observations and
+any reason for escalation. All actions remain simulated.
+
+The worker compares retained log timestamps with the earliest alert start
+in UTC. Unknown times stay unknown. Metric comparisons describe samples
+only. Prometheus duration and traffic requirements still govern alerting.
+Restart requires the latest cited Docker state to be exited, dead or
+running and unhealthy, sampled within 120 seconds. A suspected hang alone
+is insufficient. Rollback requires two verified running image identities
+and matching before/after error windows within the last 30 minutes. Only
+samples from the current revision count. A single observed image cannot
+support rollback.
+
+Before every simulation the worker makes a fresh read-only MCP request for
+the target's Docker status, container ID, image ID and process timestamps.
+Rollback also refreshes the route error rates. These are backend checks
+independent of model tools. No job lock is held during the calls. The worker
+checks ownership, revision, resolution and the exact approval again under
+lock. An unchanged failure can proceed after a delayed approval. A changed
+container, process, image, state or failing route set invalidates the old
+approval. A new eligible proposal requires a new revision and decision.
+An unavailable live check escalates without execution. The checks are
+point-in-time observations and execution is still simulated.
+
+### Rollback evidence gap
+
+Ordinary alert collection begins after deployment. It sees the current
+image and error window. Repeating those reads cannot reconstruct the
+previous running image. The standard bad-release demonstration therefore
+escalates even when the new version is causing errors.
+
+The smallest proposed change is a deployment hook that saves one bounded
+record per service in an existing agent PostgreSQL checkpoint, separate
+from incident threads. Before replacing the container, read the baseline
+route error rates and then the running image ID, start time and observation
+time via MCP. Immediately after deployment, capture the new running image
+ID and start time. At investigation, verify that the current container
+still matches, and compare a complete later 30-second error window for
+the same routes. Keep the original timestamps and attach verified evidence
+to the new revision. Reject stale, missing or conflicting records. This
+hook is a proposal only. No new deployment table was added.
+
+Run from the project root in PowerShell.
+
+~~~powershell
+.\.venv\Scripts\python.exe -m pytest -q
+docker compose build migrate
+docker compose --profile test run --rm tests
+docker compose --profile test stop test-db
+~~~
+
+### Historical evaluation baseline
+
+The existing scripts/evaluate_diagnosis.py runner uses the original evidence
+format. It does not yet evaluate the new worker policy. Preserve the original
+results in .cache/diagnosis. The repeatable evaluation is a separate step.
+
+For live evaluation only, set GROQ_API_KEY and optionally MODEL_NAME in
+the ignored root .env. The default is openai/gpt-oss-20b. The worker does
+not receive the key. Review the preview for sensitive data before sending.
+
+~~~powershell
+.\.venv\Scripts\python.exe scripts/evaluate_diagnosis.py --live
+~~~
+
+Run the same command to resume. Completed JSON files in .cache/diagnosis
+are skipped. Keep these local because they include sanitized observations.
+Use a different --folder for a separate model run. Quota headers, usage,
+finish reasons and timestamps are recorded. A paused provider request is
+eligible for retry. A truncated response is a completed technical escalation
+and must be reported separately. Never count it as an honest abstention.
+
+Compare each asserted cause and its citations with the local fault
+controller after inference. Record correct, wrong or escalated. An
+unsupported assertion is wrong even when it recommends escalation.
+Evidence IDs are one-based positions in the saved revision. Only the
+bounded Docker, Prometheus and database observations are exposed.
+Historical evaluation only reads the immutable snapshot. No live query,
+GitHub patch, alert label or controller metadata is sent. In active worker
+investigations with MCP enabled, the model can also request a fresh sample
+with `{"refresh":["E3"]}`. The worker resolves each visible ID to its original
+approved read-only query, audits the call and appends a new evidence ID.
+Snapshot reads and refreshes share a four-call cap per diagnosis.

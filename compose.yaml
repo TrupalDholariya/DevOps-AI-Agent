@@ -78,6 +78,8 @@ services:
     environment:
       AGENT_DB_USER: agent_worker
       MCP_ENABLED: ${SHOP_READ_PASSWORD:+1}
+      MODEL_PROVIDER: ${MODEL_PROVIDER:-disabled}
+      MODEL_NAME: ${MODEL_NAME:-openai/gpt-oss-20b}
       AGENT_DB_PASSWORD: ${WORKER_PASSWORD}
       LANGSMITH_TRACING: "false"
       LANGGRAPH_STRICT_MSGPACK: "true"
@@ -137,6 +139,7 @@ services:
         python -m pytest tests integration_tests -q -o cache_dir=/tmp/pytest-cache
     environment:
       AGENT_DB_HOST: test-db
+      MODEL_PROVIDER: fake
       LANGGRAPH_STRICT_MSGPACK: "true"
       LANGSMITH_TRACING: "false"
       WORKER_PASSWORD: ${WORKER_PASSWORD}

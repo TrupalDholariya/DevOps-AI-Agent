@@ -10,6 +10,30 @@ from agent.evidence.proxy import app, unpack
 from agent.evidence.server import create, queries
 
 
+def test_status_binds_state_and_identifiers_from_one_inspect(monkeypatch):
+    from agent.evidence import proxy
+    from agent.evidence.common import scrub
+
+    paths = []
+
+    async def inspect(client, path):
+        paths.append(path)
+        return json.dumps({
+            "Id": "a"*64, "Image": "sha256:" + "b"*64, "RestartCount": 1,
+            "Config": {"Labels": {"com.docker.compose.project": "shopkart-local",
+                                  "com.docker.compose.service": "api"}},
+            "State": {"Status": "exited", "ExitCode": 1, "OOMKilled": False,
+                      "StartedAt": "2025-01-01T00:00:00Z", "FinishedAt": "2025-01-01T00:00:05Z"}
+        }).encode()
+
+    monkeypatch.setattr(proxy, "read", inspect)
+    data = scrub(asyncio.run(proxy.inspect("api", "status")))
+    assert paths == ["/containers/shopkart-local-api-1/json"]
+    assert data["status"] == "exited" and data["container_id"] == "a"*64
+    assert data["id"] == "sha256:" + "b"*64 and data["finished_at"] == "2025-01-01T00:00:05Z"
+    assert scrub({"container_id": "secret"})["container_id"] == "[REDACTED]"
+
+
 @pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
 def test_proxy_denies_writes(method):
     client = TestClient(app)

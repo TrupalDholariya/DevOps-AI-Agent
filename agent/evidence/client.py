@@ -4,6 +4,7 @@ import json
 import logging
 import re
 import time
+from datetime import datetime, timezone
 
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
@@ -35,12 +36,13 @@ async def invoke(source: str, args: dict) -> dict:
             return {"status": "ok", **response.structuredContent}
 
 
-async def collect(db: DB, owner: Claim, revision: int, service: str) -> list[dict]:
+async def collect(db: DB, owner: Claim, revision: int, service: str, *,
+                  refresh: tuple[str, dict] | None = None, seconds: float = 30) -> list[dict]:
     if service not in SERVICES:
         with locked(db, owner):
             audit(db, owner, "evidence_rejected", revision=revision, reason="unknown_service")
         return []
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + min(30, seconds)
     # Reserve space for per-call metadata and failure records in the checkpoint.
     remaining = 65536 - 8192
     results = []
@@ -75,7 +77,7 @@ async def collect(db: DB, owner: Claim, revision: int, service: str) -> list[dic
             audit(db, owner, "evidence_finished", **meta, status=result["status"],
                   duration_ms=int((time.monotonic()-start)*1000), size=size,
                   truncated=result.get("truncated", False))
-        results.append({**meta, **result})
+        results.append({**meta, **result, "observed_at": datetime.now(timezone.utc).isoformat()})
         return result
 
     async def source_calls(source: str) -> None:
@@ -88,5 +90,10 @@ async def collect(db: DB, owner: Claim, revision: int, service: str) -> list[dic
                     if isinstance(sha, str) and re.fullmatch("[0-9a-f]{40}", sha):
                         await call(source, {"kind": "diff", "sha": sha})
 
-    await asyncio.gather(*(source_calls(s) for s in ("docker", "metrics", "database", "github")))
+    if refresh is not None:
+        if refresh not in plan(service) or refresh[0] == "github":
+            raise ValueError("Unsupported evidence refresh")
+        await call(*refresh)
+    else:
+        await asyncio.gather(*(source_calls(s) for s in ("docker", "metrics", "database", "github")))
     return results
