@@ -523,3 +523,74 @@ The final Windows run passed 104 tests in 2.94 s. The Docker suite passed
 161 tests in 32.80 s plus one migration check in 0.47 s. The suites overlap.
 Both reported the existing OpenTelemetry warning. Alembic and dependency
 checks passed. Reproduce with the [offline commands](../README.md#milestone-7-diagnosis).
+
+## Milestone 7 step 2 — Frozen evaluation, original eight only
+
+Local freeze 7583423941e77fa6ecdbd1b5bf039bd849ee4113 preceded live inference.
+Prompt SHA-256 was be7a987bee12e4bf135780b9b9242580e89feeb42aec0ea3ecf50d21e4ce2dd2.
+No held-out cases were created, opened or evaluated. The separate test-only
+directory accepts references to saved firing checkpoints. The default suite
+does not discover files there. The old baseline remains in .cache/diagnosis.
+
+Follow the [evaluation instructions](../README.md#repeatable-diagnosis-evaluation).
+Start the existing agent-db and worker first. Run the same command to
+verify and skip completed work. The private output directory is
+.cache/evaluation/7583423941e77fa6ecdbd1b5bf039bd849ee4113/original.
+It contains the messages, checkpoint and prompt fingerprints, validated
+diagnoses, backend decisions, usage and rate headers. A paused file
+records the interrupted attempt separately. Do not count it as a fourth run.
+
+Windows passed 108 tests in 9.31 s. Docker passed 165 tests in 30.82 s
+including the unit suite, plus one migration check in 0.56 s. Dependency
+and schema checks passed. Both suites reported the existing OpenTelemetry
+warning. Docker Desktop was started for the evaluation. The existing
+worker, agent database and isolated test database were stopped afterwards.
+
+### Actual original-suite results
+
+Three separate Groq request sequences per checkpoint used openai/gpt-oss-20b,
+temperature zero, low reasoning effort and 768 completion tokens. The first
+message and saved evidence fingerprint were identical across each case's
+three repetitions. The repetitions test repeatability on fixed evidence,
+not generalization to new incidents. No actions were executed.
+
+| Incident | Original single run | Run 1 | Run 2 | Run 3 | Important evidence retained by code |
+| --- | --- | --- | --- | --- | --- |
+| 133 Bad release | Wrong | Escalated | Escalated | Escalated | E3 product 5xx 100% |
+| 134 Configuration | Correct | Invalid | Invalid | Invalid | E3 shipping 5xx 100% |
+| 135 Payment | Correct | Invalid | Invalid | Invalid | E2 and E14 payment and checkout 5xx 100% |
+| 136 Latency | Escalated | Invalid | Wrong | Invalid | E6 search p95 5.9 seconds |
+| 137 Database | Wrong | Invalid | Invalid | Invalid | E3 exited, E12–E15 unreachable, E2 and E4 API impact |
+| 138 Crash | Escalated | Correct | Correct | Invalid | E4 exited with code 137, OOM flag false |
+| 139 Memory | Escalated | Escalated | Escalated | Escalated | E8 memory 88.86% above 80% |
+| 140 Restarts | Escalated | Invalid | Invalid | Invalid | E11 three process starts changed in 120 seconds |
+
+Grades were assigned after inference. Correct means supported immediate
+failure at the fault-category level. The two crash diagnoses identify
+process termination, not why it was killed. The latency answer cited E3
+and attributed slowness to read-only database mode. That flag describes
+the diagnostic session. The causal claim was wrong despite recommending
+escalation. Escalated means a validated abstention. The bad-release answers
+overlooked the visible v2 tag but correctly avoided inferring deployment
+history. Invalid means validation failed twice, forcing a technical fallback.
+The runner stores the validation category, not the rejected response bodies
+or field-level errors, so the exact reasons for rejection are unknown.
+
+- Correct 2/24, wrong 1/24, validated abstentions 6/24, invalid 15/24.
+  Wrong confident rate was 4.17% of all runs, 11.11% of validated answers
+  and 33.33% of the three asserted diagnoses. This is descriptive only.
+- Four runs validated on the first call. Five more validated after correction.
+  All 24 final backend decisions escalated. Both proposed restarts failed
+  the timestamp check because these historical snapshots lack the required
+  sample time. This replay exercised no successful action approvals.
+- Zero unsupported actions passed and zero invented IDs were accepted.
+  All accepted citations were checked against the last visible input.
+  Each escalation retained important facts. All outbound user messages
+  passed the known-marker scan. No response hit the completion cap.
+- Across all attempts, 46 requests consumed 46 of the reported 100 daily
+  requests. The token limit was 8,000 per minute. Final headers showed
+  54 requests and 6,885 tokens remaining. No HTTP 429 responses.
+  One provider error interrupted 140 run 3. Resume skipped 23 completed
+  results. The 45 normal responses reported 33,268 input and 11,016
+  output tokens, including 4,138 reasoning tokens. Maximum output was 397.
+  The failed provider call did not return usable token counts.
