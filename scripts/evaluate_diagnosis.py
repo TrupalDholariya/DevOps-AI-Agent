@@ -89,7 +89,7 @@ async def evaluate(ids: list[int], live: bool, folder: Path) -> None:
                 events[-1]["headers"] = quota.headers.copy()
                 print(incident, events[-1], flush=True)
 
-        result = await investigate(Groq(options, quota), evidence, options, record)
+        result = await investigate(Groq(options, quota), evidence, options, record, on_rejection=record)
         data = dict(incident=incident, model=options.model_name, events=events,
                     truncated=any(e.get("finish") == "truncated" for e in events),
                     diagnosis=result.model_dump(), observations=evidence)

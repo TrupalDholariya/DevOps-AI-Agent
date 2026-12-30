@@ -121,6 +121,7 @@ def normalize(rows: list[dict], revision: int, start: str | None = None,
                              "connections": ("total", "active", "capacity"),
                              "locks": ("waiting",), "transactions": ("commits", "rollbacks", "deadlocks")}
                     data = dict(zip(names[kind], data[kind], strict=True))
+                    data.pop("read_only", None)  # Describes only our diagnostic session.
                     important = kind == "locks" and data["waiting"] > 0
             else:
                 raise ValueError("unsupported observation")

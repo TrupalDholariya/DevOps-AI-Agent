@@ -83,7 +83,7 @@ class Recorder:
     async def generate(self, system: str, observations: str, cap: int) -> Reply:
         await asyncio.sleep(wait_seconds(self.quota, self.reserve))
         self.messages.append(dict(system=system, user=observations, cap=cap))
-        save(self.folder / "inflight.json", {"messages": self.messages})
+        save(self.folder / "suite-inflight.json", {"messages": self.messages})
         try:
             reply = await self.provider.generate(system, observations, cap)
         finally:
@@ -109,7 +109,7 @@ async def trial(provider: Provider, quota: Quota, folder: Path, reserve: int,
             item["headers"] = quota.headers.copy()
         events.append(item)
 
-    result = await investigate(recorder, facts, options, record)
+    result = await investigate(recorder, facts, options, record, on_rejection=record)
     decision = review(result, facts, rows, now)
     bind_proposal(decision, rows, revision, now)
     ids = set(result.evidence_for + result.evidence_against)
@@ -125,7 +125,9 @@ async def trial(provider: Provider, quota: Quota, folder: Path, reserve: int,
 
 
 async def run(suite: Suite, live: bool, root: Path, options: Options, version: str,
-              reserve: int = 2) -> None:
+              reserve: int = 2, *, single: bool = False) -> None:
+    if single and suite != "original":
+        raise ValueError("Single runs require original checkpoints")
     if live and (not options.groq_api_key or not options.groq_api_key.get_secret_value().strip()):
         raise SystemExit("Set GROQ_API_KEY in the ignored root .env")
     ids = cases(suite)
@@ -144,7 +146,7 @@ async def run(suite: Suite, live: bool, root: Path, options: Options, version: s
                 raise ValueError("No preview generated")
             print(i, preview.requests[0][1])
             continue
-        for repetition in range(1, REPETITIONS + 1):
+        for repetition in range(1, 2 if single else REPETITIONS + 1):
             path = folder / f"{i}-{repetition}.json"
             identity = dict(version=version, suite=suite, incident=i, repetition=repetition,
                             prompt=digest(SYSTEM), snapshot=digest(encode(snapshot)),
@@ -174,13 +176,22 @@ if __name__ == "__main__":
     parser.add_argument("--suite", choices=["original", "held_out"], default="original")
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--reserve", type=int, default=2)
+    parser.add_argument("--single", action="store_true", help="One original pass on a working tree snapshot")
     args = parser.parse_args()
     if args.reserve < 0:
         parser.error("reserve must be non-negative")
-    version = freeze() if args.live or args.suite == "held_out" else "preview"
+    if args.single:
+        if args.suite != "original":
+            parser.error("--single is only for original cases")
+        paths = [*sorted((ROOT / "agent").rglob("*.py")), Path(__file__),
+                 ROOT / "scripts/evaluate_diagnosis.py", ROOT / "requirements.lock"]
+        version = "candidate-" + digest(encode([(p.relative_to(ROOT).as_posix(),
+                                                sha256(p.read_bytes()).hexdigest()) for p in paths]))
+    else:
+        version = freeze() if args.live or args.suite == "held_out" else "preview"
     try:
         asyncio.run(run(args.suite, args.live, ROOT / ".cache" / "evaluation",
                         Options(_env_file=ROOT / ".env") if args.live else Options(),
-                        version, args.reserve))
+                        version, args.reserve, single=args.single))
     except Pause as exc:
         raise SystemExit(str(exc)) from None

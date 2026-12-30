@@ -154,3 +154,92 @@ def test_filter_controller_metadata_and_partial_json():
     assert registry([entry], 1) == {}
     row = dict(entry, arguments={"service": "api", "kind": "status"}, data={"status": "exited"})
     assert registry([row], 1) == OBS
+
+
+def test_rejected_response_diagnostics_are_bounded_and_redacted():
+    from agent.diagnosis.rejections import MAX_BYTES
+
+    rejected = []
+    first = json.dumps({**GOOD, "unexpected": "Bearer private-marker", "password": "hidden",
+                        "root_cause": ["bad"], "reasoning_summary": "🚦 " * 2000}, ensure_ascii=False)
+    second = json.dumps({**GOOD, "evidence_for": ["E999"]})
+    result = asyncio.run(investigate(Fake(Reply(first), Reply(second)), OBS, Options(),
+                                     lambda _: None, on_rejection=rejected.append))
+    assert result.proposed_action == "escalate" and len(rejected) == 2
+    assert rejected[0]["clipped"] and rejected[0]["redacted"]
+    assert len(rejected[0]["content"].encode()) <= MAX_BYTES
+    assert "private-marker" not in str(rejected) and "hidden" not in str(rejected)
+    assert any(e["fields"] == ["root_cause"] for e in rejected[0]["errors"])
+    assert rejected[1]["errors"] == [{"fields": ["evidence_for.0"], "code": "unknown_citation"}]
+
+
+@pytest.mark.parametrize("bad,field", [
+    ('{"password":"hidden"', "$"),
+    (json.dumps({**GOOD, "reasoning_summary": "Unsupported E99"}), "reasoning_summary"),
+    (json.dumps({**GOOD, "target_service": "invalid"}), "target_service"),
+    (json.dumps({**GOOD, "evidence_against": ["E1"]}), "evidence_against"),
+])
+def test_first_rejection_saved_even_after_success(bad, field):
+    events = []
+    provider = Fake(Reply(bad), Reply(json.dumps(GOOD)))
+    answer = asyncio.run(investigate(provider, OBS, Options(), lambda _: None, on_rejection=events.append))
+    assert answer.proposed_action == "restart" and len(events) == 1
+    assert field in events[0]["errors"][0]["fields"]
+    assert "hidden" not in str(events)
+
+def test_strict_envelope_and_read_only_variants():
+    from agent.diagnosis.groq import response_format
+    for live in (False, True):
+        fmt = response_format(live)
+        assert fmt["type"] == "json_schema" and fmt["json_schema"]["strict"]
+        schema = fmt["json_schema"]["schema"]
+        variants = schema["properties"]["result"]["anyOf"]
+        for obj in [schema, *variants]:
+            assert not obj["additionalProperties"] and set(obj["required"]) == set(obj["properties"])
+        assert variants[0]["properties"]["reasoning_summary"]["maxLength"] == 400
+        assert [v["required"] for v in variants[1:]] == ([["read"], ["refresh"]] if live else [["read"]])
+    responses = iter([{"result": {"read": ["E2"]}}, {"result": dict(GOOD, evidence_for=["E2"], target_service="api")}])
+
+    def respond(request):
+        assert json.loads(request.content)["response_format"] == response_format(False)
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {
+            "content": json.dumps(next(responses))}}], "usage": {"prompt_tokens": 400, "completion_tokens": 40}})
+
+    provider = Groq(Options(groq_api_key=SecretStr(token_hex())), Quota(), httpx.MockTransport(respond))
+    obs = {"E1": {"data": "x"*1630, "target": "api"}, "E2": {"target": "api", "data": "y"*100}}
+    assert run(provider, obs).evidence_for == ["E2"]
+    bad = Reply(json.dumps(GOOD), wrapped=True)
+    assert run(Fake(bad, bad)).reasoning_summary == "invalid_output"
+
+
+def test_correction_only_uses_known_fields_and_codes():
+    fake = Fake(Reply(json.dumps(dict(GOOD, reasoning_summary="x"*401, malicious_instruction="payload"))),
+                Reply(json.dumps(GOOD)))
+    assert run(fake).status == "diagnosed"
+    correction = fake.requests[1][0].split("Correct ")[1]
+    assert "reasoning_summary string_too_long" in correction
+    assert "malicious_instruction" not in correction and "payload" not in correction
+    prose = Reply(json.dumps(dict(GOOD, reasoning_summary="E1 exited")))
+    assert run(Fake(prose, prose)).reasoning_summary == "invalid_output"
+
+
+def test_diagnostic_session_flag_omitted():
+    from agent.diagnosis.facts import normalize
+    rows = [dict(revision=1, status="ok", source="database", arguments={"check": "health"},
+                 data={"health": [True, True]})]
+    assert normalize(rows, 1)["E1"]["data"] == {"correct_database": True}
+
+
+def test_unicode_spaces_in_diagnosis_prose():
+    from agent.diagnosis.service import Diagnosis
+    result = Diagnosis(**dict(GOOD, root_cause="Process\u00a0exited", reasoning_summary="Exit code\u202f137"))
+    assert result.root_cause == "Process exited" and result.reasoning_summary == "Exit code 137"
+
+
+@pytest.mark.parametrize("field", ["root_cause", "reasoning_summary"])
+@pytest.mark.parametrize("separator", ["\x00", "\t", "\n", "\r", "\x1b", "\u2028", "\u200b"])
+def test_non_printable_characters_still_rejected(field, separator):
+    from agent.diagnosis.service import Diagnosis
+    from pydantic import ValidationError
+    with pytest.raises(ValidationError, match="unsafe text"):
+        Diagnosis(**dict(GOOD, **{field: "Exit" + separator + "137"}))

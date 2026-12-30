@@ -23,6 +23,7 @@ class Reply:
     completion: int = 0
     reasoning: int | None = None
     retry_after: float = 0
+    wrapped: bool = False
 
 
 class Provider(Protocol):

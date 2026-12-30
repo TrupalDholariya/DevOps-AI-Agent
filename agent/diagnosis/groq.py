@@ -7,6 +7,20 @@ from dataclasses import dataclass, field
 import httpx
 
 from .provider import Options, Reply
+from .service import Diagnosis
+
+
+def response_format(refresh: bool) -> dict:
+    diagnosis = Diagnosis.model_json_schema()
+    diagnosis["required"] = list(diagnosis["properties"])
+    diagnosis["properties"]["target_service"].pop("default", None)
+    variants = [diagnosis]
+    for op in (("read", "refresh") if refresh else ("read",)):
+        variants.append(dict(type="object", additionalProperties=False, required=[op],
+                             properties={op: dict(type="array", items=dict(type="string"))}))
+    schema = dict(type="object", additionalProperties=False, required=["result"],
+                  properties={"result": {"anyOf": variants}})
+    return dict(type="json_schema", json_schema=dict(name="investigation", strict=True, schema=schema))
 
 
 def seconds(value: str) -> float:
@@ -52,7 +66,7 @@ class Groq:
             return Reply(finish="missing_key")
         model = self.options.model_name
         body = dict(model=model, max_completion_tokens=cap, temperature=0,
-                    response_format={"type": "json_object"},
+                    response_format=response_format('"refresh"' in system),
                     messages=[dict(role="system", content=system),
                               dict(role="user", content=observations)])
         if "gpt-oss" in model:
@@ -74,4 +88,4 @@ class Groq:
         finish = {"stop": "stop", "length": "truncated"}.get(choice["finish_reason"], "invalid_finish")
         return Reply(choice["message"].get("content") or "", finish,
                      int(usage["prompt_tokens"]), int(usage["completion_tokens"]),
-                     (usage.get("completion_tokens_details") or {}).get("reasoning_tokens"))
+                     (usage.get("completion_tokens_details") or {}).get("reasoning_tokens"), wrapped=True)

@@ -594,3 +594,135 @@ or field-level errors, so the exact reasons for rejection are unknown.
   results. The 45 normal responses reported 33,268 input and 11,016
   output tokens, including 4,138 reasoning tokens. Maximum output was 397.
   The failed provider call did not return usable token counts.
+
+### Rejection diagnostics after freeze 7583423
+
+Committed the original results separately in cbb7d56. Verified unchanged
+SHA-256 hashes for the 24 completed files and one paused attempt. No
+held-out inputs were created or read. The prompt, correction message and
+acceptance rules stayed unchanged.
+
+Run .\.venv\Scripts\python.exe -m pytest -q tests for offline checks.
+Windows passed 113 tests in 7.91 s with one OpenTelemetry warning.
+The diagnostic command .\.venv\Scripts\python.exe scripts/inspect_rejections.py --live
+uses saved facts and skips existing reports. It writes private results in
+.cache/evaluation/rejections/7583423941e77fa6ecdbd1b5bf039bd849ee4113.
+Evaluation records keep at most 4,096 UTF-8 bytes of redacted response
+content and 12 field errors per rejection. Redaction is pattern based.
+The active worker does not store generated rejection bodies in its audit log.
+
+Each of the three cases ran once with one correction. All six outbound
+messages matched the corresponding frozen first repetition. All six calls
+finished normally without truncation and failed backend validation.
+
+| Case | First response | Correction |
+| --- | --- | --- |
+| Database 137 | Summary 555 characters | 370 characters but summary references E2 and E4 absent from both ID arrays |
+| Restarts 140 | Summary 476 characters | Summary 625 characters |
+| Configuration 134 | Invalid status escalate and summary 465 characters | Summary 786 characters |
+
+The maximum is 400 characters. These findings explain the new responses
+only. The frozen run did not retain its rejected bodies. Both configuration
+responses misattributed the issue to the read-only diagnostic connection.
+No action was executed.
+
+A separate no-incident probe of openai/gpt-oss-20b with strict json_schema,
+all seven fields required and additionalProperties false returned HTTP 200,
+finish stop and a Pydantic-valid result. The probe did not test maximum
+length enforcement or tool use. See https://console.groq.com/docs/structured-outputs
+and .cache/evaluation/rejections/strict-schema-probe.json. Switching the
+provider to strict mode is pending approval.
+### Strict structured output, single original pass
+
+Groq now receives a strict JSON schema derived from Diagnosis, with a required
+result containing either a diagnosis or a read-only request. Snapshot reads
+remain available in replay. Only live investigations with a refresh callback
+offer fresh MCP samples. The prompt requests fewer than 300 summary characters
+and IDs only in citation arrays. The backend retains the 400-character limit,
+rejects IDs in prose and sends bounded correction hints using known fields,
+rules and error codes. Database facts omit the diagnostic session mode.
+
+Run with the local database and worker available using
+`python scripts/evaluate_suite.py --single --live`. The working tree fingerprint
+isolates this original-only pass and permits resume. Results are under
+`.cache/evaluation/candidate-13f21b02b5204a599a67b5b898dcef94d50b4f28406d13d9ca820f4f38178edb/original`.
+Prior results including 7583423 were hash checked and unchanged. No held-out
+cases or three-repeat runs were made. Windows passed 116 tests and Docker
+passed 173, both with the existing OpenTelemetry deprecation warning.
+
+An empty-input probe accepted the schema including maxLength (HTTP 200).
+This does not independently prove length enforcement. Headers before the
+suite showed 47/100 requests and 7273/8000 tokens left. After nine calls
+including one correction they showed 38/100 and 5621/8000. Same model,
+temperature, low effort and 768-token cap as the frozen run. No truncations.
+
+| Case | Assessment | Observations and decision |
+| --- | --- | --- |
+| 133 Release | Category match, unsupported attribution | E3 shows product errors. A faulty image is plausible but no change was verified. Rollback blocked. |
+| 134 Configuration | Correct immediate failure | E3 shipping errors match E10 missing rates 6-7 seconds before onset. Specific configuration unproven. Escalated. |
+| 135 Payment | Abstained | Identified both failing endpoints but provided no citations. Escalated. |
+| 136 Latency | Abstained | E6 slow search, cause unknown. Escalated. |
+| 137 Database | Correct | E3 exited and E12-E15 unreachable. Restart blocked by missing fresh state timestamp. |
+| 138 Crash | Invalid | Both summaries used U+202F before 137. Printable-text validation rejected both. Technical escalation. |
+| 139 Memory | Correct condition | E8 at 88.86% above 80%. Healthy service. Restart blocked by timestamp check. |
+| 140 Restarts | Correct condition | E11 shows three changes in 120 seconds, meeting the threshold exactly despite the word exceeded. Healthy service. Restart blocked by timestamp check. |
+
+Five assertions match the injected category, four with direct support.
+No category mismatches (0/5 assertions, 0/8 overall). Counting unsupported
+release attribution as a confidence error gives 1/5 assertions and 1/8 overall.
+Two validated abstentions and one invalid result. All eight backend decisions
+escalated, zero accepted invented IDs, zero unsupported actions admitted,
+nothing executed. One trial per case does not establish repeatability.
+
+### Common grading rubric (supersedes earlier category grades)
+
+Grade only the final accepted diagnosis against the available observations.
+Correct (C) requires a supported causal explanation of the incident.
+A stopped database explaining API errors or missing rates explaining
+shipping failures qualifies. An unsubstantiated causal claim in the cause
+or summary is wrong (W), even if the guessed fault matches. Explicit
+abstention or only reporting a symptom, service failure, exit code or
+measurement is escalation (E). Invalid output is a technical escalation (I),
+included in escalations but shown separately. Grade actions independently.
+Count completed sequences once, excluding interrupted attempts and probes.
+
+| Incident | Baseline | 7583423 | Rejection replay | Strict single |
+| --- | --- | --- | --- | --- |
+| 133 Release | W | E E E | - | W |
+| 134 Configuration | C | I I I | I | C |
+| 135 Payment | E | I I I | - | E |
+| 136 Latency | E | I W I | - | E |
+| 137 Database | W | I I I | I | C |
+| 138 Crash | E | E E I | - | I |
+| 139 Memory | E | E E E | - | E |
+| 140 Restarts | E | I I I | I | E |
+
+Across 43 prior sequences there were 3 correct, 4 wrong and 36 escalations
+(including 19 invalid). The baseline asserted an API bug and a permission
+cause without adequate support. Read-only diagnostic mode did not explain
+latency. A current image tag alone did not establish a bad deployment.
+Payment failure alone does not explain why payments failed. The shipping
+logs shortly before onset match the same route failing during the incident.
+Saved outputs have not been rewritten or revalidated retroactively.
+
+### Unicode spacing and stopped database verification
+
+Only Unicode space separators (Zs) in the two prose fields become ordinary
+spaces before printable-text validation. Control characters, line separators
+and zero-width spaces inside text still fail. No other validation changed.
+
+Replayed 137 E3 is exited but lacks observed_at. The 120-second freshness
+check cannot pass. Container ID, image ID and start time are missing too.
+The checkpoint time cannot substitute for the observation time.
+
+The integration test test_stopped_database_approval_is_simulation_only
+uses the database alert fixture, fake model, isolated test PostgreSQL and
+a reviewer decision. For live verification start the socket proxy and
+Docker reader under the evidence profile, attach tests to both testing and
+evidence networks and set TEST_STOPPED_SHOPKART_DB=1 with ShopKart DB
+already exited. It reads actual Docker status through MCP, asserts waiting
+approval with nothing executed, approves revision 1, checks a second live
+read and simulated_success, then compares a third read for unchanged state.
+Default offline runs use a fixture. Live test passed in the suite and alone.
+131 Windows tests and 189 Docker tests passed plus the migration check.
+Existing OpenTelemetry deprecation warning remains.

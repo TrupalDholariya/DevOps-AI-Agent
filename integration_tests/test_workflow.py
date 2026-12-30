@@ -26,6 +26,7 @@ from agent.worker.main import run_once
 from agent.worker.queue import DB, LostClaim, claim, heartbeat, locked
 from agent.workflow import graph
 from agent.evidence import client as mcp
+from agent.evidence.client import invoke as real_invoke
 
 
 async def offline_state(source: str, args: dict) -> dict:
@@ -40,8 +41,8 @@ def role(name: str) -> Settings:
                     db_password=SecretStr(os.environ[name.upper() + "_PASSWORD"]))
 
 
-def deliver(key: str, status: str = "firing") -> None:
-    path = Path(f"monitoring/tests/fixtures/alertmanager/payment_HighErrorRate_{status}.json")
+def deliver(key: str, status: str = "firing", alert: str = "payment_HighErrorRate") -> None:
+    path = Path(f"monitoring/tests/fixtures/alertmanager/{alert}_{status}.json")
     body = json.loads(path.read_text())
     body["alerts"][0]["fingerprint"] = key
     engine = database(Settings())
@@ -52,7 +53,7 @@ def deliver(key: str, status: str = "firing") -> None:
 
 
 @pytest.fixture
-def case(monkeypatch) -> Iterator[tuple[DB, DB, int, str]]:
+def case(monkeypatch, request) -> Iterator[tuple[DB, DB, int, str]]:
     monkeypatch.setenv("MCP_ENABLED", "1")
     monkeypatch.setattr(mcp, "invoke", offline_state)
     s = Settings()
@@ -62,16 +63,54 @@ def case(monkeypatch) -> Iterator[tuple[DB, DB, int, str]]:
         while run_once(role("worker"), "drain"):
             pass
         key = token_hex(8)
-        deliver(key)
+        alert = getattr(request, "param", "payment_HighErrorRate")
+        deliver(key, alert=alert)
         incident = db.execute("SELECT incident_id FROM alerts WHERE fingerprint=%s",
                               (key,)).fetchone()["incident_id"]
         yield db, review, incident, key
         for row in db.execute("SELECT fingerprint FROM alerts WHERE status='firing'").fetchall():
-            deliver(row["fingerprint"], "resolved")
+            if row["fingerprint"] == key:
+                deliver(key, "resolved", alert)
+            else:
+                deliver(row["fingerprint"], "resolved")
 
 
 def job(db: DB, incident: int) -> dict:
     return db.execute("SELECT * FROM jobs WHERE incident_id=%s", (incident,)).fetchone()
+
+
+@pytest.mark.parametrize("case", ["database_DatabaseConnectionFailure"], indirect=True)
+def test_stopped_database_approval_is_simulation_only(case, monkeypatch):
+    db, reviewer, incident, _ = case
+    assert os.environ["MODEL_PROVIDER"] == "fake"
+    samples = []
+    live = os.getenv("TEST_STOPPED_SHOPKART_DB") == "1"
+
+    async def read(source, args):
+        if source != "docker" or args != {"service": "database", "kind": "status"}:
+            return {"status": "failed"}
+        result = await (real_invoke if live else offline_state)(source, args)
+        assert result["data"]["status"] == "exited"
+        samples.append(result["data"])
+        return result
+
+    monkeypatch.setattr(mcp, "invoke", read)
+    assert run_once(role("worker"), "database-proposal")
+    row = job(db, incident)
+    assert row["status"] == "waiting_approval" and row["executed_version"] is None
+    assert row["proposal_action"] == "simulate_restart"
+    assessment = row["diagnosis_review"]
+    assert assessment["target"] == "database" and assessment["action"] == "restart"
+    assert len(samples) == 1 and assessment["expected"]["container_id"] == samples[0]["container_id"]
+    assert decide(reviewer, incident, 1, "approve")
+    assert run_once(role("worker"), "database-resume")
+    row = job(db, incident)
+    assert (row["executed_version"], row["outcome"]) == (1, "simulated_success")
+    assert len(samples) == 2 and samples[0] == samples[1]
+    if live:
+        import asyncio
+        after = asyncio.run(real_invoke("docker", {"service": "database", "kind": "status"}))
+        assert after["data"] == samples[0]
 
 
 def ten_minutes_later(monkeypatch):
