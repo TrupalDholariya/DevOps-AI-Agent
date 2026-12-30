@@ -1,0 +1,37 @@
+services:
+  agent-db:
+    environment:
+      POSTGRES_DB: agent_review_demo
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "localhost", "-U", "postgres", "-d", "agent_review_demo"]
+  migrate:
+    environment:
+      AGENT_DB_NAME: agent_review_demo
+  reviewer:
+    profiles: [approval-demo]
+    environment:
+      AGENT_DB_NAME: agent_review_demo
+  approval-demo-worker:
+    profiles: [approval-demo]
+    image: devops-agent:local
+    command: ["python", "-m", "scripts.review_demo", "worker"]
+    read_only: true
+    environment:
+      AGENT_DB_NAME: agent_review_demo
+      AGENT_DB_USER: agent_worker
+      AGENT_DB_PASSWORD: ${WORKER_PASSWORD}
+      MCP_ENABLED: "1"
+      MODEL_PROVIDER: fake
+      LANGGRAPH_STRICT_MSGPACK: "true"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+  approval-demo-seed:
+    profiles: [approval-demo]
+    image: devops-agent:local
+    read_only: true
+    entrypoint: ["python", "-m", "scripts.review_demo"]
+    environment:
+      AGENT_DB_NAME: agent_review_demo
+      AGENT_DB_USER: intake
+      AGENT_DB_PASSWORD: ${AGENT_DB_PASSWORD}

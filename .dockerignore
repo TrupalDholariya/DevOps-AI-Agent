@@ -6,6 +6,7 @@
 !tests/**
 !scripts/evaluate_diagnosis.py
 !scripts/evaluate_suite.py
+!scripts/review_demo.py
 !integration_tests/**
 !monitoring/tests/fixtures/**
 !monitoring/prometheus/alerts.yml

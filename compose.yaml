@@ -46,6 +46,7 @@ services:
   agent-db:
     image: postgres:16-alpine
     mem_limit: 256m
+    networks: [default, reviewer]
     environment:
       POSTGRES_DB: agent
       POSTGRES_PASSWORD: ${AGENT_ADMIN_PASSWORD:?Set admin password}
@@ -94,6 +95,26 @@ services:
     environment:
       AGENT_DB_USER: agent_reviewer
       AGENT_DB_PASSWORD: ${REVIEWER_PASSWORD}
+      REVIEWER_CLI_ACTOR: ${USERNAME:-local-cli}
+  reviewer:
+    profiles: [review]
+    image: devops-agent:local
+    read_only: true
+    mem_limit: 192m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["python", "-m", "uvicorn", "agent.api.reviewer:app", "--host", "0.0.0.0",
+              "--port", "8002", "--no-proxy-headers", "--no-access-log"]
+    environment:
+      AGENT_DB_USER: agent_reviewer
+      AGENT_DB_PASSWORD: ${REVIEWER_PASSWORD}
+      REVIEWER_WEB_CREDENTIAL: ${REVIEWER_WEB_CREDENTIAL:-}
+      REVIEWER_ACTOR: ${REVIEWER_ACTOR:-local-reviewer}
+    networks: [reviewer]
+    ports: ["127.0.0.1:8002:8002"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
   intake:
     image: devops-agent:local
     read_only: true
@@ -156,6 +177,7 @@ services:
 volumes:
   data:
 networks:
+  reviewer:
   socket: {internal: true}
   evidence: {internal: true}
   outbound: {}

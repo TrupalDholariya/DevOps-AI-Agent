@@ -41,7 +41,8 @@ def claim(db: DB, worker: str, settings: Settings) -> Claim | None:
                 SELECT id,incident_id FROM jobs j WHERE id>%s AND (
                   status='pending' OR (status='running' AND lease_until <= now())
                   OR (status='waiting_approval' AND (
-                    revision IS DISTINCT FROM proposal_version OR EXISTS (
+                    revision IS DISTINCT FROM proposal_version OR proposal_expires_at IS NULL
+                    OR proposal_expires_at<=clock_timestamp() OR EXISTS (
                       SELECT FROM approvals a WHERE a.incident_id=j.incident_id
                         AND a.revision=j.proposal_version)))
                   OR (status='completed' AND outcome='simulated_success'
@@ -100,10 +101,11 @@ def locked(db: DB, owner: Claim, limit: int | None = None) -> Iterator[DictRow]:
         # Lock first, then read related tables using a fresh READ COMMITTED snapshot.
         db.execute("SELECT id FROM jobs WHERE incident_id=%s FOR UPDATE", (owner.incident,))
         job = db.execute("""
-            SELECT j.*, i.service, i.status AS incident_status,
-              (SELECT decision FROM approvals WHERE incident_id=j.incident_id
-                 AND revision=j.revision) AS decision
+            SELECT j.*, i.service, i.status AS incident_status, a.decision, a.consumed_at,
+              a.proposal_id AS decision_proposal_id, review_proposal_id(j) AS proposal_id,
+              j.proposal_expires_at<=clock_timestamp() AS proposal_expired
             FROM jobs j JOIN incidents i ON i.id=j.incident_id
+            LEFT JOIN approvals a ON a.incident_id=j.incident_id AND a.revision=j.proposal_version
             WHERE j.incident_id=%s AND claim_token=%s AND j.status='running'
               AND lease_until>clock_timestamp()
         """, (owner.incident, owner.token)).fetchone()

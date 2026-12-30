@@ -55,8 +55,9 @@ def main() -> None:
         version = wait_for(incident, "waiting_approval")["revision"]
         compose("stop", "worker")
         try:
+            status = json.loads(compose("run", "--rm", "review", "status", str(incident)))
             result = compose("run", "--rm", "review", "approve", str(incident),
-                             "--revision", str(version))
+                             "--revision", str(version), "--proposal-id", status["proposal_id"])
             print("Offline decision", result, flush=True)
             if json.loads(result)["executed_version"] is not None:
                 raise RuntimeError("Unexpected execution before restart")

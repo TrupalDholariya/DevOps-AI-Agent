@@ -6,6 +6,7 @@ from agent.diagnosis.action_policy import STATE_AGE
 from agent.diagnosis.facts import ERROR, normalize, utc
 from agent.evidence import client
 from agent.worker.queue import DB, Claim, locked
+from .review import authorized
 
 
 def binding(rows: list[dict], target: str, revision: int, now: datetime,
@@ -70,10 +71,7 @@ async def sample_after_approval(db: DB, owner: Claim, state: dict) -> list[dict]
     revision = state["revision"]
     approved = state.get("assessment") or {}
     with locked(db, owner) as job:
-        if (job["executed_version"] is not None or job["revision"] != revision
-                or job["incident_status"] != "open" or job["decision"] != "approve"
-                or job["proposal_version"] != revision or job["diagnosis_review"] != approved
-                or job["proposal_action"] != state["proposal"] or not approved.get("expected")):
+        if job["executed_version"] is not None or not authorized(job, state) or not approved.get("expected"):
             return []
         service = job["service"]
     target = approved["target"]

@@ -33,7 +33,7 @@ def run_graph(db: DB, checkpoints: DB, owner: Claim, settings: Settings,
     elif saved.interrupts:
         with locked(db, owner) as job:
             unchanged = job["revision"] == saved.values["revision"]
-            waiting = unchanged and not job["decision"]
+            waiting = unchanged and job["proposal_id"] and not job["proposal_expired"] and not job["decision"]
         if waiting:
             # Crash between persisting the interrupt and releasing the claim.
             release(db, owner, None, saved.values["revision"])

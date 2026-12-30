@@ -760,3 +760,49 @@ and zero unsupported actions admitted. No executions during evaluation.
 first call and 13/100 with 6854/8000 tokens after the last. No quota pause.
 Same eight checkpoints repeated, no held-out data. Across all 67 sequences
 8 correct, 6 wrong and 53 escalations (20 technical).
+
+## Milestone 8 — Human approval
+
+Added a loopback-only review service with an authenticated API and a simple
+page for pending proposals. The page shows the diagnosis, evidence, important
+observations, action, target, image IDs, revision, and risk. Logs and model
+text render as escaped plain text. Sign-in uses the credential generated in
+the ignored `.env`. The session cookie is HttpOnly and SameSite=Strict, and
+expires after 30 minutes. Decision requests require the local origin and the
+session's CSRF token.
+
+Migration 0007 uses the existing PostgreSQL decision path for the page, API,
+and CLI. The proposal ID is derived from the exact published content and
+deadline. The worker retains the live Docker target and rollback metrics
+recheck. It consumes a valid approval in the same transaction as the
+simulated execution record and audit event. Rejections and expirations
+escalate the job while alerts continue to determine incident status. The
+decision audit records the actor, database role, database time, and source.
+
+From the root, run `.\scripts\review-demo.ps1 -Action Start`, open
+[Incident review](http://127.0.0.1:8002), and use
+`REVIEWER_WEB_CREDENTIAL` from `.env`. Run the script with `-Action Reset`
+to resolve the synthetic alert and keep the audit history. A subsequent
+`Start` creates a fresh proposal. The demo uses a separate database and
+synthetic read-only evidence. The page uses a single named local account.
+Sign in again after a service restart. A proposal expires 30 minutes after
+publication. Prior decisions without a proposal binding cannot authorize a
+pending simulation after migration.
+
+Windows Pytest passed 133 tests in 3.22 s. Docker Pytest passed 197 tests in
+36.74 s including the Windows suite, plus one migration check in 0.41 s.
+Alembic reported no schema drift and both dependency checks passed. Pytest
+reported the existing OpenTelemetry deprecation warning. The tests cover
+unauthenticated requests, session expiry, CSRF, concurrent approvals,
+rejection followed by approval, expiry during the live read, changed
+proposal content and target, escaped script text, and worker restart.
+The first Docker run caught an intake ORM query selecting the restricted
+deadline column and a missing CLI audit source. The rerun passed after both
+were corrected.
+
+The live loopback smoke test signed in and approved demo incident 1 from
+the page. PostgreSQL showed source `page`, a consumed approval, and exactly
+one simulated execution. Reset resolved its synthetic alert. A second start
+left incident 2 waiting for approval. The main agent database and ShopKart
+were outside the demo. The diagnosis code and prompt match freeze
+`55a2991`. No held-out evaluation ran. Changes are uncommitted.

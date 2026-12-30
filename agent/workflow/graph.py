@@ -18,6 +18,7 @@ from agent.diagnosis.groq import Groq, Quota
 from agent.diagnosis.provider import Fake, Options, Reply
 from agent.diagnosis.service import Diagnosis, fallback, investigate
 from .preflight import bind_proposal, binding, sample_after_approval
+from .review import authorized, consume, display, failure
 
 
 class State(TypedDict, total=False):
@@ -139,13 +140,19 @@ def build(db: DB, owner: Claim, saver: PostgresSaver, limit: int,
                            (Jsonb(assessment), owner.incident))
                 return Command(goto="escalate", update={"outcome": "diagnosis_escalated"})
             # Publish before interrupt so a concurrent decision survives queue release.
+            shown = display(job["service"], state)
             if job["proposal_version"] != state["revision"]:
-                db.execute("""UPDATE jobs SET proposal_version=revision, proposal_action=%s,
-                           diagnosis_review=%s WHERE incident_id=%s""",
-                           (state["proposal"], Jsonb(assessment), owner.incident))
+                published = db.execute("""UPDATE jobs j SET proposal_version=revision, proposal_action=%s,
+                           diagnosis_review=%s, proposal_display=%s,
+                           proposal_expires_at=clock_timestamp()+interval '30 minutes'
+                           WHERE incident_id=%s
+                           RETURNING review_proposal_id(j) AS proposal_id, proposal_expires_at""",
+                           (state["proposal"], Jsonb(assessment), Jsonb(shown), owner.incident)).fetchone()
                 audit(db, owner, "approval_requested", revision=state["revision"],
-                      action=state["proposal"], target=assessment["target"], image=assessment["rollback_image"])
-            elif job["proposal_action"] != state["proposal"] or job["diagnosis_review"] != assessment:
+                      action=state["proposal"], target=assessment["target"], image=assessment["rollback_image"],
+                      proposal_id=published["proposal_id"], expires_at=published["proposal_expires_at"].isoformat())
+            elif (job["proposal_action"] != state["proposal"] or job["diagnosis_review"] != assessment
+                  or job["proposal_display"] != shown):
                 return Command(goto="escalate", update={"outcome": "proposal_changed"})
             return Command(goto="approval")
 
@@ -154,10 +161,14 @@ def build(db: DB, owner: Claim, saver: PostgresSaver, limit: int,
         interrupt({"incident": owner.incident, "revision": state["revision"],
                    "proposal": state["proposal"], "assessment": state.get("assessment")})
         with locked(db, owner, limit) as job:
+            reason = failure(job)
+            if job["proposal_version"] == state["revision"] and reason in (
+                    "rejected_or_missing", "approval_expired"):
+                return Command(goto="escalate", update={"outcome": reason})
             if job["revision"] != state["revision"] or job["incident_status"] == "resolved":
                 return Command(goto="collect")
-            if job["decision"] != "approve":
-                return Command(goto="escalate", update={"outcome": "rejected_or_missing"})
+            if not authorized(job, state):
+                return Command(goto="escalate", update={"outcome": reason or "invalid_approval"})
             return Command(goto="execute")
 
     def execute(state: State) -> Command:
@@ -168,12 +179,11 @@ def build(db: DB, owner: Claim, saver: PostgresSaver, limit: int,
             # continue verification even if intake changed after execution.
             if job["executed_version"] is not None:
                 return Command(goto="verify")
+            if job["proposal_version"] == state["revision"] and failure(job) == "approval_expired":
+                return Command(goto="escalate", update={"outcome": "approval_expired"})
             if job["revision"] != state["revision"] or job["incident_status"] == "resolved":
                 return Command(goto="collect")
-            if (job["decision"] != "approve" or job["proposal_version"] != state["revision"]
-                    or state["proposal"] != job["proposal_action"]
-                    or not state.get("assessment") or job["diagnosis_review"] != state["assessment"]
-                    or state["proposal"] not in ("simulate_restart", "simulate_rollback")):
+            if not authorized(job, state):
                 return Command(goto="escalate", update={"outcome": "invalid_approval"})
             approved = state["assessment"]
             current = binding(fresh, approved["target"], state["revision"], datetime.now(timezone.utc),
@@ -187,11 +197,13 @@ def build(db: DB, owner: Claim, saver: PostgresSaver, limit: int,
                 audit(db, owner, "approval_invalidated", revision=state["revision"],
                       reason="live_evidence_changed")
                 return Command(goto="collect", update={"proposal": None})
+            if not consume(db, job):
+                return Command(goto="escalate", update={"outcome": "approval_expired"})
             db.execute("UPDATE jobs SET executed_version=revision WHERE incident_id=%s",
                        (owner.incident,))
             audit(db, owner, "simulated_execution", revision=state["revision"],
                   action=state["proposal"], target=state["assessment"]["target"],
-                  image=state["assessment"]["rollback_image"])
+                  image=state["assessment"]["rollback_image"], proposal_id=job["proposal_id"])
             return Command(goto="verify")
 
     def verify(state: State) -> Command:

@@ -120,31 +120,28 @@ docker compose stop intake worker
 docker compose up -d --build --wait intake worker
 docker compose run --rm tests
 docker compose stop test-db
-.\.venv\Scripts\python scripts/verify_workflow.py
 ```
 
-The last command sends a synthetic local alert, stops the worker after it
-pauses, records a test approval, starts the worker again, checks for exactly
-one simulated execution and resolves the alert. It temporarily interrupts
-all local worker processing. It leaves the incident and audit history in
-PostgreSQL. It needs neither monitoring nor a ShopKart fault.
+Use the [isolated approval demo](#milestone-8-human-approval) to exercise the
+current workflow with a synthetic alert and a supported restart proposal.
 
-For manual testing, use the incident ID from worker logs and the revision
-from status. Review only the current proposal. Choose approve or reject once.
+For CLI review, use the incident ID from worker logs. Read the current revision
+and proposal ID from status, then choose approve or reject once.
 
 ```powershell
 docker compose logs --tail 20 worker
 $incident = 123  # replace with your waiting incident
-docker compose run --rm review status $incident
-docker compose run --rm review approve $incident --revision 1
+$review = docker compose run --rm review status $incident | ConvertFrom-Json
+$review
+docker compose run --rm review approve $incident --revision $review.revision --proposal-id $review.proposal_id
 # Alternative decision for an undecided proposal
-# docker compose run --rm review reject $incident --revision 1
+# docker compose run --rm review reject $incident --revision $review.revision --proposal-id $review.proposal_id
 ```
 
 The local test CLI records an immutable decision, even while the worker is
 offline. Migration 0004 allows review as soon as the worker publishes a
 proposal, including the interval before the interrupt finishes saving.
-Decisions require the current incident ID and proposal revision. The CLI
+Decisions require the current incident ID, revision, and proposal ID. The CLI
 cannot execute actions. Restart with `docker compose start worker`.
 The worker uses one checkpoint thread per incident and reads the current
 decision from PostgreSQL on resume. New or resolved alerts invalidate old
@@ -168,6 +165,67 @@ worker service environment. Keep heartbeat shorter than the lease.
 
 Diagnosis, proposed restart, execution and verification remain simulated.
 The reviewer uses a shared local test role. No model calls or tracing are enabled.
+
+## Milestone 8 human approval
+
+### Try the page
+
+From the repository root in PowerShell, with Docker Desktop running:
+
+```powershell
+.\scripts\review-demo.ps1 -Action Start
+```
+
+Open [Incident review](http://127.0.0.1:8002). Use the value of
+`REVIEWER_WEB_CREDENTIAL` from the ignored `.env` to sign in. Setup generates
+it if missing. The demo uses a separate Compose project and PostgreSQL
+database, a synthetic alert, and synthetic read-only observations. The normal
+worker publishes the proposal, waits for a reviewer, and records only a
+simulated action. Approving or rejecting removes the pending item from the page.
+The proposal expires 30 minutes after publication. The browser session
+expires 30 minutes after login.
+
+```powershell
+.\scripts\review-demo.ps1 -Action Reset
+.\scripts\review-demo.ps1 -Action Start
+```
+
+Reset resolves the synthetic alert and keeps the decision and execution
+history. Start creates a new incident after a reset. The demo uses port 8002,
+the same port as the main reviewer service.
+
+### Run with the main agent
+
+Use PowerShell from the root. Stop older worker and intake processes before
+applying the migration. Start the usual MCP readers and configured model when
+you need actionable proposals from the main agent.
+
+```powershell
+.\scripts\setup.ps1
+docker compose stop intake worker
+docker compose --profile review up -d --build --wait intake worker reviewer
+```
+
+The review service is published on loopback only. It uses the reviewer
+database role and a single local web account. Set `REVIEWER_ACTOR` in
+`.env` to name that account in the audit trail. The CLI records the local
+account name or the value supplied with `--actor`. The browser must sign in
+again after the review service restarts.
+
+For API clients, send a form-encoded `credential` in the body of
+`POST /login`, then retain the session cookie. Fetch proposals and the session
+CSRF token using `GET /api/proposals`. Send JSON containing `incident_id`,
+`revision`, `proposal_id`, `decision` (`approve` or `reject`), and `csrf`
+to `POST /api/decisions`. Send `Origin: http://127.0.0.1:8002` with each
+POST. A recorded decision returns 201. A changed, expired, or already
+decided proposal returns 409.
+
+The worker escalates rejections and expirations. The incident's status is
+driven by alerts. Approval applies to the exact displayed proposal, expires
+at the proposal deadline, and is consumed in the same transaction as the
+simulated execution record. The worker checks live target evidence again
+before consuming it. A decision saved before the migration without a
+proposal binding cannot authorize a pending simulation.
 
 ## Milestone 6 — Read-only incident evidence
 

@@ -13,11 +13,12 @@ from time import monotonic, sleep
 from typing import Iterator
 
 import pytest
+from fastapi.testclient import TestClient
 from psycopg.errors import InsufficientPrivilege
 from pydantic import SecretStr
 
-from agent.cli import decide
 from agent.core.config import Settings
+from agent.api.reviewer import ORIGIN, create_app
 from agent.db.session import database
 from agent.schemas.alertmanager import Notification
 from agent.services.alert_intake import store
@@ -25,6 +26,7 @@ from agent.worker.db import connect
 from agent.worker.main import run_once
 from agent.worker.queue import DB, LostClaim, claim, heartbeat, locked
 from agent.workflow import graph
+from agent.workflow.review import decide as submit_decision
 from agent.evidence import client as mcp
 from agent.evidence.client import invoke as real_invoke
 
@@ -77,6 +79,153 @@ def case(monkeypatch, request) -> Iterator[tuple[DB, DB, int, str]]:
 
 def job(db: DB, incident: int) -> dict:
     return db.execute("SELECT * FROM jobs WHERE incident_id=%s", (incident,)).fetchone()
+
+
+def proposal_id(db: DB, incident: int) -> str:
+    return db.execute("SELECT review_proposal_id(j) AS id FROM jobs j WHERE incident_id=%s",
+                      (incident,)).fetchone()["id"]
+
+
+def decide(db: DB, incident: int, revision: int, decision: str) -> bool:
+    return submit_decision(db, incident, revision, decision,
+                           proposal_id=proposal_id(db, incident), actor="test-reviewer", source="cli")
+
+
+def audit_events(incident: int, event: str) -> list[dict]:
+    settings = Settings(db_user="postgres", db_password=SecretStr(os.environ["TEST_OBSERVER_PASSWORD"]))
+    with connect(settings) as observer:
+        return observer.execute("""
+            SELECT details FROM audit_events WHERE incident_id=%s AND event_type=%s ORDER BY id
+        """, (incident, event)).fetchall()
+
+
+def web_reviewer() -> TestClient:
+    return TestClient(create_app(role("reviewer"), SecretStr("test-web-credential"), "test-operator"),
+                      base_url=ORIGIN, follow_redirects=False)
+
+
+def login_reviewer(http: TestClient, incident: int, decision: str = "approve") -> dict:
+    response = http.post("/login", data={"credential": "test-web-credential"}, headers={"Origin": ORIGIN})
+    assert response.status_code == 303
+    assert "HttpOnly" in response.headers["set-cookie"] and "SameSite=strict" in response.headers["set-cookie"]
+    reviews = http.get("/api/proposals").json()
+    item = next(row for row in reviews["proposals"] if row["incident_id"] == incident)
+    return {key: item[key] for key in ("incident_id", "revision", "proposal_id")} | {
+        "csrf": reviews["csrf"], "decision": decision,
+    }
+
+
+def test_review_api_requires_authentication_and_csrf(case):
+    db, _, incident, _ = case
+    assert run_once(role("worker"), "publish")
+    with web_reviewer() as http:
+        assert http.get("/api/proposals").status_code == 401
+        assert http.get("/").headers["location"] == "/login"
+        assert http.post("/api/decisions", json={}, headers={"Origin": ORIGIN}).status_code == 401
+        request = login_reviewer(http, incident)
+        assert http.post("/decision", data=request, headers={"Origin": "http://example.invalid"}).status_code == 403
+        assert http.post("/api/decisions", json=request).status_code == 403
+        assert http.post("/decision", data=request | {"csrf": "x" * 43},
+                         headers={"Origin": ORIGIN}).status_code == 403
+    assert job(db, incident)["status"] == "waiting_approval"
+    assert not audit_events(incident, "approval_decided")
+    assert not audit_events(incident, "simulated_execution")
+
+
+def test_page_escapes_evidence_and_reject_is_terminal(case, monkeypatch):
+    db, _, incident, _ = case
+    line = "process exited <script>alert(1)</script>"
+
+    async def read(source, args):
+        if source == "docker" and args["kind"] == "logs":
+            return {"status": "ok", "data": {"lines": [line]}}
+        return await offline_state(source, args)
+
+    monkeypatch.setattr(mcp, "invoke", read)
+    assert run_once(role("worker"), "publish")
+    with web_reviewer() as http:
+        request = login_reviewer(http, incident, "reject")
+        response = http.get("/")
+        assert response.status_code == 200
+        assert "<script>" not in response.text
+        assert "process exited &lt;script&gt;alert(1)&lt;/script&gt;" in response.text
+        assert http.post("/decision", data=request, headers={"Origin": ORIGIN}).status_code == 303
+        assert http.post("/api/decisions", json=request | {"decision": "approve"},
+                         headers={"Origin": ORIGIN}).status_code == 409
+    assert run_once(role("worker"), "rejected")
+    assert job(db, incident)["status"] == "escalated"
+    assert db.execute("SELECT status FROM incidents WHERE id=%s", (incident,)).fetchone()["status"] == "open"
+    details = audit_events(incident, "approval_decided")[0]["details"]
+    assert (details["actor"], details["source"], details["decision"]) == ("test-operator", "page", "reject")
+    assert datetime.fromisoformat(details["decided_at"]).tzinfo
+    assert not audit_events(incident, "simulated_execution")
+
+
+def test_concurrent_api_approval_is_recorded_and_consumed_once(case):
+    db, _, incident, _ = case
+    assert run_once(role("worker"), "publish")
+    barrier = Barrier(2, timeout=10)
+
+    def approve() -> int:
+        with web_reviewer() as http:
+            request = login_reviewer(http, incident)
+            barrier.wait()
+            return http.post("/api/decisions", json=request, headers={"Origin": ORIGIN}).status_code
+
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(pool.map(lambda _: approve(), range(2))) == [201, 409]
+    assert run_once(role("worker"), "consume")
+    assert not run_once(role("worker"), "idle")
+    assert job(db, incident)["outcome"] == "simulated_success"
+    row = db.execute("SELECT created_at,consumed_at FROM approvals WHERE incident_id=%s",
+                     (incident,)).fetchone()
+    assert row["consumed_at"] >= row["created_at"]
+    decisions = audit_events(incident, "approval_decided")
+    assert len(decisions) == 1 and decisions[0]["details"]["source"] == "api"
+    assert len(audit_events(incident, "simulated_execution")) == 1
+
+
+@pytest.mark.parametrize("during_recheck", [False, True])
+def test_expired_proposal_escalates_without_execution(case, monkeypatch, during_recheck):
+    db, _, incident, _ = case
+    assert run_once(role("worker"), "publish")
+
+    def expire():
+        db.execute("UPDATE jobs SET proposal_expires_at=clock_timestamp() WHERE incident_id=%s", (incident,))
+
+    with web_reviewer() as http:
+        request = login_reviewer(http, incident)
+        if during_recheck:
+            assert http.post("/api/decisions", json=request, headers={"Origin": ORIGIN}).status_code == 201
+
+            async def expire_during_read(source, args):
+                expire()
+                return await offline_state(source, args)
+
+            monkeypatch.setattr(mcp, "invoke", expire_during_read)
+        else:
+            expire()
+            assert http.post("/api/decisions", json=request, headers={"Origin": ORIGIN}).status_code == 409
+    assert run_once(role("worker"), "expired")
+    row = job(db, incident)
+    assert (row["status"], row["outcome"], row["executed_version"]) == ("escalated", "approval_expired", None)
+    assert db.execute("SELECT status FROM incidents WHERE id=%s", (incident,)).fetchone()["status"] == "open"
+    assert not audit_events(incident, "simulated_execution")
+
+
+def test_changed_proposal_rejects_stale_browser_and_cli_id(case):
+    db, review, incident, _ = case
+    assert run_once(role("worker"), "publish")
+    with web_reviewer() as http:
+        request = login_reviewer(http, incident)
+        db.execute("""
+            UPDATE jobs SET proposal_display=jsonb_set(proposal_display, '{risk}', '"Changed risk"')
+            WHERE incident_id=%s
+        """, (incident,))
+        assert http.post("/api/decisions", json=request, headers={"Origin": ORIGIN}).status_code == 409
+        assert not submit_decision(review, incident, request["revision"], "approve",
+                                   proposal_id=request["proposal_id"], actor="test-reviewer", source="cli")
+    assert not audit_events(incident, "simulated_execution")
 
 
 @pytest.mark.parametrize("case", ["database_DatabaseConnectionFailure"], indirect=True)
@@ -429,12 +578,16 @@ def test_restart_and_offline_approval(case: tuple) -> None:
         process("worker", "-m", "agent.worker.main", "--once").check_returncode()
         assert job(db, i)["status"] == "waiting_approval"
     deliver(key)  # duplicate should preserve the pending approval
-    process("reviewer", "-m", "agent.cli", "approve", str(i), "--revision", "1").check_returncode()
+    process("reviewer", "-m", "agent.cli", "approve", str(i), "--revision", "1",
+            "--proposal-id", proposal_id(review, i), "--actor", "offline-reviewer").check_returncode()
     assert not decide(review, i, 1, "reject")
     assert job(db, i)["executed_version"] is None
     process("worker", "-m", "agent.worker.main", "--once").check_returncode()
     row = job(db, i)
     assert (row["outcome"], row["executed_version"], row["attempts"]) == ("simulated_success", 1, 0)
+    details = audit_events(i, "approval_decided")[0]["details"]
+    assert details["actor"] == "offline-reviewer" and details["source"] == "cli"
+    assert datetime.fromisoformat(details["decided_at"]).tzinfo
     assert not run_once(role("worker"), "idle")
 
 
@@ -667,14 +820,15 @@ def test_exact_proposal_revision(case: tuple, decision: str) -> None:
     assert not decide(review, i, 2, decision)  # evidence changed, proposal still v1
     assert run_once(worker, "refresh")
     args = ("-m", "agent.cli", decision, str(i))
+    proposal = proposal_id(review, i)
     assert process("reviewer", *args).returncode == 2
     for wrong in (1, 3):
-        assert process("reviewer", *args, "--revision", str(wrong)).returncode == 2
+        assert process("reviewer", *args, "--revision", str(wrong), "--proposal-id", proposal).returncode == 2
         assert not review.execute(
-            "INSERT INTO approvals(incident_id,revision,decision) VALUES (%s,%s,%s)",
-            (i, wrong, decision)).rowcount
+            "INSERT INTO approvals(incident_id,revision,decision,proposal_id,actor,source) "
+            "VALUES (%s,%s,%s,%s,'test-reviewer','cli')", (i, wrong, decision, proposal)).rowcount
     assert job(db, i)["status"] == "waiting_approval"
-    process("reviewer", *args, "--revision", "2").check_returncode()
+    process("reviewer", *args, "--revision", "2", "--proposal-id", proposal).check_returncode()
     assert run_once(worker, "accepted")
     assert job(db, i)["executed_version"] == (2 if decision == "approve" else None)
 

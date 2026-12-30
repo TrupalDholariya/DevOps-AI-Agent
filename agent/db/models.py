@@ -67,6 +67,8 @@ class Job(Base):
     proposal_version: Mapped[int | None] = mapped_column(server_default=FetchedValue())
     proposal_action: Mapped[str | None] = mapped_column(server_default=FetchedValue())
     diagnosis_review: Mapped[dict | None] = mapped_column(JSONB, deferred=True, server_default=FetchedValue())
+    proposal_display: Mapped[dict | None] = mapped_column(JSONB, deferred=True, server_default=FetchedValue())
+    proposal_expires_at: Mapped[Timestamp | None] = mapped_column(deferred=True, server_default=FetchedValue())
     steps: Mapped[int] = mapped_column(server_default="0")
     worker_id: Mapped[str | None] = mapped_column(server_default=FetchedValue())
     claim_token: Mapped[str | None] = mapped_column(server_default=FetchedValue())
@@ -81,12 +83,19 @@ class Job(Base):
 
 class Approval(Base):
     __tablename__ = "approvals"
-    __table_args__ = (CheckConstraint("decision IN ('approve','reject')"),)
+    __table_args__ = (
+        CheckConstraint("decision IN ('approve','reject')"),
+        CheckConstraint("source IN ('page','api','cli')", name="approval_source"),
+    )
 
     incident_id: Mapped[int] = mapped_column(ForeignKey("incidents.id"), primary_key=True)
     revision: Mapped[int] = mapped_column(primary_key=True)
     decision: Mapped[str]
     created_at: Mapped[Created]
+    proposal_id: Mapped[str | None]
+    actor: Mapped[str | None]
+    source: Mapped[str | None]
+    consumed_at: Mapped[Timestamp | None]
 
 
 class AuditEvent(Base):
