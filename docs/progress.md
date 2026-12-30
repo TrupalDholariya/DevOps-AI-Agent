@@ -919,7 +919,6 @@ model disabled to process the review decision. The demo's Stop command
 disables real execution and verifies that both write-side services stopped.
 The [CI workflow](../.github/workflows/ci.yml) runs the migration and agent
 tests against a separate PostgreSQL database with the fake model.
-**CI is untested on GitHub.**
 
 ### Held-out method
 
@@ -1039,3 +1038,18 @@ and real execution disabled.
 After recovery, ShopKart passed 9 tests in 2.29 s with the existing
 OpenTelemetry and Starlette warnings. An earlier sandboxed attempt passed
 five offline tests and timed out on four localhost integration tests.
+
+### GitHub Actions verification
+
+The push of `cfafb8b` to `main` triggered CI on December 30, 2026. The
+`agent` job passed, including the Docker image build and the migrations,
+unit tests, and integration tests with the fake model.
+[GitHub Actions run 52758041164](https://github.com/TrupalDholariya/DevOps-AI-Agent/actions/runs/52758041164)
+
+### Future work
+
+- **Sandboxed code fixing.** Test proposed patches in isolated Docker
+  environments and present the changes and test results for human review.
+- **Rollback execution.** Capture verified deployment history, bind a
+  rollback to a known-good release, require human approval, and verify
+  recovery after execution.

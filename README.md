@@ -94,7 +94,17 @@ and token use are in the [held-out report](docs/progress.md#held-out-results).
 - The reviewer uses a single local account. The Docker proxies are trusted
   processes and enforce separate read and write allowlists.
 - GitHub Actions uses the fake model and a test PostgreSQL database.
-  **Untested on GitHub** until the workflow runs there.
+  Migrations, agent unit tests, and integration tests passed on December
+  30, 2026. [GitHub Actions run for `cfafb8b`](https://github.com/TrupalDholariya/DevOps-AI-Agent/actions/runs/52758041164)
+
+## Future work
+
+- **Sandboxed code fixing.** Propose and test code patches in an isolated
+  Docker environment, then present the patch and test results for human
+  review.
+- **Rollback execution.** Record verified deployment history and use it to
+  select a known-good release. Require human approval before executing
+  the rollback and verify recovery afterward.
 
 ## PowerShell setup
 
