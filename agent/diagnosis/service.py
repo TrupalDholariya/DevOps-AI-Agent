@@ -164,6 +164,7 @@ async def investigate(provider: Provider, evidence: dict, options: Options,
                 return fallback("denied_action")
             result = Diagnosis.model_validate(raw)
             if set(result.evidence_for + result.evidence_against) <= visible.keys():
+                record({"event": "validated"})
                 return result
             issue = "unknown_citation"
         except (ValueError, RecursionError):

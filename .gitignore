@@ -24,6 +24,7 @@ ENV/
 .mypy_cache/
 .ruff_cache/
 .cache/
+/evaluation/held_out/*.json
 .tox/
 .nox/
 .hypothesis/

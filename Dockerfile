@@ -8,6 +8,7 @@ COPY migrations migrations
 COPY agent agent
 COPY tests tests
 COPY scripts/evaluate_diagnosis.py scripts/
+COPY scripts/evaluate_suite.py scripts/
 COPY integration_tests integration_tests
 COPY monitoring/tests/fixtures monitoring/tests/fixtures
 COPY monitoring/prometheus/alerts.yml monitoring/prometheus/alerts.yml

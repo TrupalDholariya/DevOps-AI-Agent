@@ -26,17 +26,23 @@ with connect(Settings()) as db:
     for row in PostgresSaver(db).list(config):
         s = row.checkpoint["channel_values"]
         if s.get("evidence") and any(a["status"]=="firing" for a in s.get("alerts", [])):
-            print(json.dumps([s["revision"], s["evidence"]]))
+            start = db.execute("SELECT min(starts_at) AS t FROM alerts WHERE incident_id=%s",
+                               (int(sys.argv[1]),)).fetchone()["t"]
+            print(json.dumps([s["revision"], s["evidence"], start.isoformat(), row.checkpoint["ts"]]))
             break
     else:
         raise SystemExit("Missing firing checkpoint")
 """
 
 
-def snapshot(incident: int) -> dict:
+def capture(incident: int) -> tuple[int, list[dict], str, str]:
     out = subprocess.check_output(["docker", "compose", "exec", "-T", "worker", "python", "-",
                                    str(incident)], cwd=ROOT, input=EXPORT.encode(), timeout=30)
-    revision, rows = json.loads(out)
+    return tuple(json.loads(out))
+
+
+def snapshot(incident: int) -> dict:
+    revision, rows, _, _ = capture(incident)
     return registry(rows, revision)
 
 

@@ -292,26 +292,39 @@ docker compose --profile test run --rm tests
 docker compose --profile test stop test-db
 ~~~
 
-### Historical evaluation baseline
+### Repeatable diagnosis evaluation
 
-The existing scripts/evaluate_diagnosis.py runner uses the original evidence
-format. It does not yet evaluate the new worker policy. Preserve the original
-results in .cache/diagnosis. The repeatable evaluation is a separate step.
+Keep the original single-run baseline in `.cache/diagnosis` unchanged.
+With the existing database and worker running, preview the normalized
+inputs first. The default suite only uses firing checkpoints 133 through
+140. Each gets three independent request sequences on identical evidence.
+No fresh service queries, approvals or executions occur during replay.
 
 For live evaluation only, set GROQ_API_KEY and optionally MODEL_NAME in
 the ignored root .env. The default is openai/gpt-oss-20b. The worker does
 not receive the key. Review the preview for sensitive data before sending.
 
 ~~~powershell
-.\.venv\Scripts\python.exe scripts/evaluate_diagnosis.py --live
+.\.venv\Scripts\python.exe scripts/evaluate_suite.py
+.\.venv\Scripts\python.exe scripts/evaluate_suite.py --live
 ~~~
 
-Run the same command to resume. Completed JSON files in .cache/diagnosis
-are skipped. Keep these local because they include sanitized observations.
-Use a different --folder for a separate model run. Quota headers, usage,
-finish reasons and timestamps are recorded. A paused provider request is
+Run the same command to resume. Completed results under
+`.cache/evaluation/<code-commit>/<suite>/<incident>-<repetition>.json`
+are skipped after checking the prompt, options and checkpoint fingerprints.
+Each stores the exact outbound messages, validated response, observations,
+action decision and usage. Keep these local. Run one process at a time.
+Both suites share quota state. Requests are spaced by at least 6.5 seconds
+after the previous response and respect token/reset and retry headers.
+The default reserve is two requests. A paused provider request is
 eligible for retry. A truncated response is a completed technical escalation
 and must be reported separately. Never count it as an honest abstention.
+
+Only after freezing the code and prompt, a separate tester can add private
+checkpoint references to `evaluation/held_out/`. Opt in explicitly with
+`--suite held_out`. The default suite never opens that directory.
+Live runs require clean tracked code and record the most recent commit
+affecting the runtime or runner. Use that same revision for held-out runs.
 
 Compare each asserted cause and its citations with the local fault
 controller after inference. Record correct, wrong or escalated. An
