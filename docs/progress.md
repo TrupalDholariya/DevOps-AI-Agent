@@ -806,3 +806,107 @@ one simulated execution. Reset resolved its synthetic alert. A second start
 left incident 2 waiting for approval. The main agent database and ShopKart
 were outside the demo. The diagnosis code and prompt match freeze
 `55a2991`. No held-out evaluation ran. Changes are uncommitted.
+
+## Milestone 9 — Restart executor, automated checks complete
+
+Migration 0008 separates the executor and manual release roles. The worker
+can read decisions but cannot insert or update them. PostgreSQL records
+simulation consumption. Real execution requires the explicit real_restart
+proposal, a matching live inspection and an unused unexpired approval.
+The executor commits consumption and intent together before dispatch.
+A private proxy permits start or restart only for local ShopKart db, api
+and payment. The evidence proxy remains read-only. Recovery uses read-only
+route checks, container health and Prometheus traffic for at least 60 seconds.
+Uncertain transitions retain a service lock. The operator command inspects
+twice and audits release without retrying. Failed verification escalates.
+
+Follow the [restart demo and shutdown guide](../README.md#milestone-9-restart-demo).
+The demo uses the existing fake diagnosis provider with live evidence.
+Real execution defaults off. Diagnosis and prompt unchanged.
+
+Windows Pytest passed 152 tests in 7.10 s. Final Docker Pytest passed
+230 tests in 38.35 s including the Windows suite, plus the migration
+check in 0.32 s. Alembic detected no schema drift. Docker pip check,
+Compose configuration and git diff --check passed. Existing OpenTelemetry
+deprecation warning remains. The expanded lock test exposed an empty
+SELECT result being treated as false, causing 10 failures including
+follow-on cases. Selecting the owning incident ID fixed the check.
+The fresh database rerun passed.
+
+PostgreSQL roles and workflow were exercised with mocked Docker operations.
+No live restart, real write proxy or end-to-end recovery was tested.
+Human acceptance remains pending. Unsupported write-only routes fail
+verification. The operator name is self-reported alongside the unlock role.
+Rollback execution is deferred to a later milestone beginning with verified
+deployment history. No commit or push.
+
+### Reviewer login correction
+
+Chrome 159 submitted the native login form with Origin null, no Referer
+and Host 127.0.0.1:8002 under no-referrer. The mandatory origin check
+rejected the POST before credential validation. With same-origin, Chrome
+sent the exact local origin and /login referrer. A real headless Chrome
+login reached Incident review. No decision was submitted. Reload /login
+after deploying the reviewer. The login log records the three headers
+with referrer filtering and excludes form data and cookies. Host, Origin
+and CSRF enforcement are unchanged.
+
+Windows passed 153 tests. Docker initially failed the offline CLI approval
+test despite the expected stored outcome. The unchanged rerun passed 231
+tests in 33.95 s plus the migration check. The first failure remains
+unexplained. The existing OpenTelemetry warning remains. No commit.
+
+### Milestone 9 safety correction after the live failure
+
+The database stopped in incident 143. Incident 144 restarted the unhealthy
+API despite failed database probes. Alembic could not connect at startup.
+Prometheus lost the API's database gauge, which cleared the database alert
+before the worker resumed the approved revision. Approval 143 was never
+consumed. Verification 144 correctly failed with zero successful samples.
+
+The dependency policy was changed after observing this failure. Keep commit
+`55a2991` as the held-out evaluation reference. The frozen prompt and
+previous results are unchanged. No held-out evaluation ran. Only the three
+ShopKart services are declared. The API requires database, plus payment
+for checkout. The executor rechecks the dependencies and reserves them
+until the execution concludes or an uncertain run is manually released.
+No proposal is automatically redirected to a different service.
+
+See the [recovery criteria and demo](../README.md#safety-correction-after-incidents-143-and-144).
+A pre-action alert resolution must pass fresh container, connectivity,
+reporter and symptom checks. Missing evidence escalates with
+`resolution_unconfirmed`. Real post-action verification is unchanged.
+Migration 0009 records new approval audit times with six fractional digits
+in UTC. The trigger test covers zero through six significant digits.
+The earlier truncated traceback cannot prove that defect caused the
+historical failure.
+
+Existing API fixtures needed explicit healthy dependency evidence. The
+refresh test now checks the original and refreshed API samples around the
+three extra observations. The final clean Docker run passed 256 tests in
+43.44 s plus the migration check in 0.29 s. Windows passed 163 tests in
+3.60 s. The existing OpenTelemetry warning remains. Alembic check,
+Docker pip check, Compose configuration and git diff --check passed.
+The replay used real PostgreSQL with mocked evidence and Docker dispatch.
+It blocked the API and dispatched once for the database. Automated tests
+also covered resolution before and after handoff, missing data, dependency
+loss after approval and conflicting reservations. Real execution was
+switched off before implementation. No live restart, main database upgrade,
+commit or push was performed. The corrected live demo is pending.
+
+### Milestone 9 live acceptance passed on 2026-12-30
+
+The corrected stopped-database demo passed. Incident 146 completed with
+outcome `verified`. Diagnosis used the **fake model** with live evidence.
+The reviewer approved revision 1 once through the page. The audit recorded
+one database restart intent. Docker used `start` because the container was
+exited. The database started at 11:30:54 UTC. Verification recorded 13
+successful samples over 60 seconds and finished at 11:32:10 UTC.
+
+Across all incidents from 11:28:19 through verification, the audit showed
+one approval, one execution intent and one verified result. There were
+**zero API restarts**. API incident 147 escalated without execution because
+the diagnosis lacked a cited current stopped or unhealthy target state.
+Docker confirmed the API had been running since 09:04:28 UTC, before the
+test. This run demonstrates live recovery with one approved database action.
+It does not evaluate the frozen model or prompt.

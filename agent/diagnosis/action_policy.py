@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta
 import re
 
+from agent.dependencies import connected, dependencies, healthy
 from .facts import ERROR, WINDOW, observations, utc
 from .service import Diagnosis
 
@@ -54,7 +55,36 @@ def rollback(facts: dict, rows: list[dict], cited: set[str], now: datetime) -> t
     return "No matching same-route error increase across the deployment", None
 
 
-def review(result: Diagnosis, facts: dict, rows: list[dict], now: datetime) -> dict:
+def dependency_failure(target: str, routes: set[str], facts: dict, rows: list[dict],
+                       now: datetime) -> str | None:
+    try:
+        required = dependencies(target, routes)
+    except ValueError:
+        return "Unknown or cyclic dependency"
+
+    def valid(key: str) -> bool:
+        row = rows[int(key[1:]) - 1]
+        when = utc(row.get("observed_at"))
+        return bool(when and now - STATE_AGE <= when <= now and row.get("status") == "ok"
+                    and not row.get("truncated") and not facts[key].get("unavailable"))
+
+    for service in required:
+        states = [k for k, f in facts.items() if f["target"] == service
+                  and f["source"] == "docker" and f["kind"] == "status"]
+        if not states or not valid(states[-1]) or not healthy(rows[int(states[-1][1:])-1]["data"]):
+            return f"Required dependency {service} is down or its health is unknown"
+        if service == "database":
+            probes = [k for k, f in facts.items() if f["source"] == "database"]
+            checks = [k for k in probes if facts[k]["kind"] == "health"]
+            if (not checks or not valid(checks[-1])
+                    or not connected(rows[int(checks[-1][1:])-1]["data"])
+                    or any(facts[k].get("data", {}).get("reachable") is False for k in probes)):
+                return "Required dependency database is unreachable or connectivity is unknown"
+    return None
+
+
+def review(result: Diagnosis, facts: dict, rows: list[dict], now: datetime,
+           *, routes: set[str] | None = None) -> dict:
     """Only this decision may reach the approval gate."""
     action, target = result.proposed_action, result.target_service
     cited = set(result.evidence_for + result.evidence_against)
@@ -82,7 +112,7 @@ def review(result: Diagnosis, facts: dict, rows: list[dict], now: datetime) -> d
             if not stamp or not now - STATE_AGE <= stamp <= now:
                 reason = "Missing or stale target state timestamp"
             elif key in supporting and not facts[key].get("truncated") and (stopped or unhealthy):
-                reason = None
+                reason = dependency_failure(target, routes or set(), facts, rows, now)
     return {"action": "escalate" if reason else action, "reason": reason,
             "target": target if not reason else None, "rollback_image": image,
             "important_ids": [k for k, fact in facts.items() if fact.get("important")],

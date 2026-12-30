@@ -1,4 +1,4 @@
-"""Bind a simulation to one observed container and recheck it after approval."""
+"""Bind a proposal to one observed container and recheck it after approval."""
 import re
 from datetime import datetime
 

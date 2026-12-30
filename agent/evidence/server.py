@@ -59,12 +59,28 @@ def queries(service: str) -> dict[str, str]:
     }
 
 
+def recovery_query(service: str, metric: str) -> str:
+    if service not in ("api", "payment"):
+        raise ValueError("Unknown reporter")
+    labels = f'job="shopkart",instance="{service}:8000"'
+    if metric == "traffic":
+        counter = "shopkart_http_requests_total{" + labels + "}"
+        return ("sum by(route)(increase(" + counter + "[30s])) and on(route) "
+                "max by(route)(time()-timestamp(" + counter + ") <= 6)")
+    series = {"availability": "up", "database_up": "shopkart_db_up"}[metric] + "{" + labels + "}"
+    return f"{series} and (time()-timestamp({series}) <= 6)"
+
+
 async def metrics(service: Literal["api", "payment"],
-                  metric: Literal["error_rate", "latency", "memory", "restarts"]) -> dict[str, Any]:
+                  metric: Literal["error_rate", "latency", "memory", "restarts",
+                                "availability", "database_up", "traffic"]) -> dict[str, Any]:
     async with httpx.AsyncClient(timeout=4, trust_env=False) as c:
         url = httpx.URL("http://prometheus:9090/api/v1/query",
-                        params={"query": queries(service)[metric]})
-        result = json.loads(await read(c, str(url)))["data"]["result"]
+                        params={"query": queries(service).get(metric) or recovery_query(service, metric)})
+        body = json.loads(await read(c, str(url)))
+        if body.get("status") != "success" or body.get("warnings"):
+            raise ValueError("Incomplete monitoring response")
+        result = body["data"]["result"]
         return bounded({metric: [{"route": clean(r["metric"].get("route", "")),
                                   "value": clean(r["value"][1])} for r in result]})
 

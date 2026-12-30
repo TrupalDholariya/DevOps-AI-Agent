@@ -1,4 +1,4 @@
-"""No external actions. All decisions are re-read from PostgreSQL."""
+"""The worker hands real restarts to the isolated executor."""
 import asyncio
 import os
 import time
@@ -17,8 +17,10 @@ from agent.diagnosis.facts import normalize
 from agent.diagnosis.groq import Groq, Quota
 from agent.diagnosis.provider import Fake, Options, Reply
 from agent.diagnosis.service import Diagnosis, fallback, investigate
+from .recovery import confirm
 from .preflight import bind_proposal, binding, sample_after_approval
-from .review import authorized, consume, display, failure
+from .review import authorized, display, failure, simulation_valid
+from agent.executor import enabled
 
 
 class State(TypedDict, total=False):
@@ -49,7 +51,7 @@ def build(db: DB, owner: Claim, saver: PostgresSaver, limit: int,
                     if alert[field]:
                         alert[field] = alert[field].astimezone(timezone.utc).isoformat()
         evidence = []
-        if os.getenv("MCP_ENABLED") == "1":
+        if job["incident_status"] == "open" and os.getenv("MCP_ENABLED") == "1":
             from agent.evidence.client import collect as gather
             evidence = asyncio.run(gather(db, owner, job["revision"], job["service"]))
         return dict(alerts=alerts, revision=job["revision"], symptom_service=job["service"],
@@ -107,7 +109,8 @@ def build(db: DB, owner: Claim, saver: PostgresSaver, limit: int,
             reader = refresh if os.getenv("MCP_ENABLED") == "1" else None
             result = asyncio.run(investigate(provider, evidence, options, record, reader))
         now = datetime.now(timezone.utc)
-        assessment = review(result, normalize(rows, revision, start), rows, now)
+        routes = {a["labels"]["route"] for a in state["alerts"] if a["labels"].get("route")}
+        assessment = review(result, normalize(rows, revision, start), rows, now, routes=routes)
         bind_proposal(assessment, rows, revision, now)
         assessment.update(revision=revision, model=result.model_dump())
         with locked(db, owner):
@@ -123,9 +126,16 @@ def build(db: DB, owner: Claim, saver: PostgresSaver, limit: int,
         with locked(db, owner, limit):
             active = any(a["status"] == "firing" for a in state["alerts"])
             action = state.get("assessment", {}).get("action")
+            if enabled():
+                return dict(proposal="real_restart" if active and action == "restart" else None)
             return dict(proposal="simulate_" + action if active and action in ("restart", "rollback") else None)
 
     def gate(state: State) -> Command:
+        # Only read after resolution, outside the job transaction. Fence the result below.
+        confirmed = False
+        if (all(a["status"] == "resolved" for a in state["alerts"])
+                and os.getenv("MCP_ENABLED") == "1"):
+            confirmed = asyncio.run(confirm(db, owner, state["symptom_service"], state["alerts"]))
         with locked(db, owner, limit) as job:
             if job["revision"] != state["revision"]:
                 return Command(goto="collect")
@@ -133,8 +143,17 @@ def build(db: DB, owner: Claim, saver: PostgresSaver, limit: int,
                 return Command(goto="escalate", update={"outcome": "changed_after_execution",
                                                         "proposal": None})
             if job["incident_status"] == "resolved":
-                return Command(goto="close", update={"proposal": None, "outcome": "self_resolved"})
+                outcome = "self_resolved" if confirmed else "resolution_unconfirmed"
+                audit(db, owner, "resolution_checked", confirmed=confirmed, revision=job["revision"])
+                return Command(goto="close" if confirmed else "escalate",
+                               update={"proposal": None, "outcome": outcome})
             assessment = state.get("assessment")
+            if enabled() and assessment and assessment.get("model", {}).get("proposed_action") == "rollback":
+                reason = "Rollback unavailable: deployment history and rollback execution are deferred"
+                db.execute("UPDATE jobs SET diagnosis_review=%s WHERE incident_id=%s",
+                           (Jsonb(dict(assessment, action="escalate", reason=reason)), owner.incident))
+                audit(db, owner, "rollback_deferred", reason=reason)
+                return Command(goto="escalate", update={"outcome": "rollback_requires_deployment_history"})
             if not state["proposal"] or not assessment:
                 db.execute("UPDATE jobs SET diagnosis_review=%s WHERE incident_id=%s",
                            (Jsonb(assessment), owner.incident))
@@ -172,6 +191,13 @@ def build(db: DB, owner: Claim, saver: PostgresSaver, limit: int,
             return Command(goto="execute")
 
     def execute(state: State) -> Command:
+        if state["proposal"] == "real_restart":
+            with locked(db, owner, limit) as job:
+                if job["incident_status"] == "resolved":
+                    return Command(goto="collect")
+                if not enabled() or not authorized(job, state):
+                    return Command(goto="escalate", update={"outcome": "invalid_real_approval"})
+                return Command(goto="handoff", update={"outcome": "awaiting_executor"})
         fresh = (asyncio.run(sample_after_approval(db, owner, state))
                  if os.getenv("MCP_ENABLED") == "1" else [])
         with locked(db, owner, limit) as job:
@@ -197,7 +223,7 @@ def build(db: DB, owner: Claim, saver: PostgresSaver, limit: int,
                 audit(db, owner, "approval_invalidated", revision=state["revision"],
                       reason="live_evidence_changed")
                 return Command(goto="collect", update={"proposal": None})
-            if not consume(db, job):
+            if not simulation_valid(db, job):
                 return Command(goto="escalate", update={"outcome": "approval_expired"})
             db.execute("UPDATE jobs SET executed_version=revision WHERE incident_id=%s",
                        (owner.incident,))
@@ -223,7 +249,7 @@ def build(db: DB, owner: Claim, saver: PostgresSaver, limit: int,
     graph.add_edge("collect", "diagnose")
     graph.add_edge("diagnose", "propose")
     graph.add_edge("propose", "gate")
-    for name in ("close", "escalate"):
+    for name in ("close", "escalate", "handoff"):
         graph.add_node(name, finish)
         graph.add_edge(name, END)
     return graph.compile(checkpointer=saver)

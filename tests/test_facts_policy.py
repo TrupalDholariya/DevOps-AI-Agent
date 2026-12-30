@@ -35,6 +35,12 @@ def assess(rows, result=None):
     return review(result or proposal(), normalize(rows, 7), rows, NOW)
 
 
+def healthy_database():
+    return [row("status", {"status": "running", "health": "healthy"}, "database"),
+            dict(source="database", arguments={"check": "health"}, revision=7,
+                 observed_at=NOW.isoformat(), status="ok", data={"health": [True, "on"]})]
+
+
 def test_thresholds_track_monitoring():
     config = Path("monitoring/prometheus/alerts.yml").read_text()
     assert f"shopkart_memory_ratio > {MEMORY}" in config
@@ -72,7 +78,7 @@ def test_log_timeline(stamp, expected):
 @pytest.mark.parametrize("state", [{"status": "exited"}, {"status": "dead"},
                                    {"status": "running", "health": "unhealthy"}])
 def test_restart_supported_by_direct_state(state):
-    assert assess([row("status", state)])["action"] == "restart"
+    assert assess([row("status", state), *healthy_database()])["action"] == "restart"
 
 
 @pytest.mark.parametrize("samples", [
@@ -87,7 +93,7 @@ def test_restart_supported_by_direct_state(state):
     [row("logs", {"logs": "ERROR: status exited"})],
 ])
 def test_no_unsupported_restart(samples):
-    decision = assess(samples)
+    decision = assess([*samples, *healthy_database()])
     assert decision["action"] == "escalate" and decision["reason"] and decision["target"] is None
 
 
@@ -175,3 +181,42 @@ def test_missing_evidence_and_wrong_revision():
     assert assess([], fallback("timeout"))["observations"]["collection"]["unavailable"]
     with pytest.raises(ValueError, match="Unknown evidence"):
         assess([row("status", {"status": "exited"}, revision=6)])
+
+
+@pytest.mark.parametrize("failure", ["missing", "stopped", "stale", "truncated", "unknown",
+                                     "unreachable", "contradiction", "missing_probe"])
+def test_dependency_must_be_confirmed(failure):
+    docker, probe = healthy_database()
+    rows = [row("status", {"status": "running", "health": "unhealthy"}), docker, probe]
+    if failure == "missing":
+        rows.pop(1)
+    elif failure == "stopped":
+        docker["data"]["status"] = "exited"
+    elif failure == "stale":
+        docker["observed_at"] = (NOW - timedelta(seconds=121)).isoformat()
+    elif failure == "truncated":
+        probe["truncated"] = True
+    elif failure == "unknown":
+        docker["status"] = "timeout"
+    elif failure == "unreachable":
+        probe["data"] = {"reachable": False}
+    elif failure == "contradiction":
+        rows.append(dict(probe, arguments={"check": "connections"}, data={"reachable": False}))
+    else:
+        rows.pop()
+    assert assess(rows)["action"] == "escalate"
+    assert "database" in assess(rows)["reason"]
+
+
+def test_dependency_graph_is_bounded_and_fails_closed(monkeypatch):
+    from agent.dependencies import REQUIRED, dependencies
+
+    assert set(REQUIRED) == {"api", "database", "payment"}
+    assert dependencies("api", {"/products"}) == ["database"]
+    assert dependencies("api", {"/checkout"}) == ["database", "payment"]
+    monkeypatch.setitem(REQUIRED, "database", ("payment",))
+    assert dependencies("api", set()) == ["database", "payment"]
+    monkeypatch.setitem(REQUIRED, "payment", ("api",))
+    assert assess([row("status", {"status": "exited"}), *healthy_database()])["action"] == "escalate"
+    with pytest.raises(ValueError):
+        dependencies("other", set())

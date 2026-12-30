@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
+from agent.dependencies import ROUTE_REQUIRED, dependencies
 from agent.worker.queue import Claim, DB, audit, locked
 from .common import SERVICES, scrub
 
@@ -20,6 +21,12 @@ def plan(service: str) -> list[tuple[str, dict]]:
         raise ValueError("unknown service")
     targets = [service] if service == "api" else [service, "api"]
     calls = [("docker", dict(service=s, kind=k)) for s in targets for k in ("status", "image", "logs")]
+    # Collect status only for dependencies of the possible targets, including checkout.
+    routes = {route for name, route in ROUTE_REQUIRED if name in targets}
+    required = {dep for target in targets for dep in dependencies(target, routes)}
+    for dependency in sorted(required):
+        if dependency not in targets:
+            calls.append(("docker", {"service": dependency, "kind": "status"}))
     calls += [("metrics", dict(service=s, metric=m)) for s in targets if s != "database"
               for m in ("error_rate", "latency", "memory", "restarts")]
     calls += [("database", dict(check=k)) for k in ("health", "connections", "locks", "transactions")]

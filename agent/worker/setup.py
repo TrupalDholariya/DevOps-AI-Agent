@@ -14,7 +14,12 @@ def setup() -> None:
         PostgresSaver(db).setup()
         with db.transaction():
             for role, key in (("agent_worker", "WORKER_PASSWORD"),
-                              ("agent_reviewer", "REVIEWER_PASSWORD")):
+                              ("agent_reviewer", "REVIEWER_PASSWORD"),
+                              ("agent_executor", "EXECUTOR_PASSWORD"),
+                              ("agent_unlock", "UNLOCK_PASSWORD")):
+                if key in ("EXECUTOR_PASSWORD", "UNLOCK_PASSWORD") and not os.getenv(key):
+                    db.execute(sql.SQL("ALTER ROLE {} NOLOGIN").format(sql.Identifier(role)))
+                    continue
                 password = os.environ[key]
                 if not password:
                     raise ValueError("Empty role password")

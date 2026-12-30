@@ -84,7 +84,7 @@ def proposal(item: dict, csrf: str) -> str:
     important = {key: observations[key] for key in assessment["important_ids"] if key in observations}
     fields = {
         "Service": shown["service"],
-        "Proposed action": item["action"].replace("simulate_", "Simulate ").capitalize(),
+        "Proposed action": item["action"].replace("real_restart", "Real restart").replace("simulate_", "Simulate ").capitalize(),
         "Target": assessment["target"],
         "Container ID": expected["container_id"],
         "Current image": expected["image_id"],
@@ -128,6 +128,16 @@ def create_app(settings: Settings, credential: SecretStr | None, actor: str) -> 
 
     @app.middleware("http")
     async def local_only(request: Request, call_next):
+        if request.method == "POST" and request.url.path == "/login":
+            # Never log form data, cookies, URL queries or arbitrary referrer paths.
+            referer = request.headers.get("referer")
+            if referer:
+                referer = referer.split("?", 1)[0].split("#", 1)[0]
+                if referer not in (ORIGIN + "/", ORIGIN + "/login"):
+                    referer = "[other]"
+            logging.getLogger("uvicorn.error").info(
+                "Review login Origin=%r Referer=%r Host=%r",
+                request.headers.get("origin"), referer, request.headers.get("host"))
         if request.headers.get("host") != HOST:
             return JSONResponse({"detail": "Invalid review host"}, status_code=400)
         if request.method == "POST" and request.headers.get("origin") != ORIGIN:
@@ -135,7 +145,8 @@ def create_app(settings: Settings, credential: SecretStr | None, actor: str) -> 
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Referrer-Policy"] = "no-referrer"
+        # Chrome sends Origin: null for form POSTs under no-referrer.
+        response.headers["Referrer-Policy"] = "same-origin"
         response.headers["Content-Security-Policy"] = (
             "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
             "frame-ancestors 'none'; base-uri 'none'"
@@ -176,7 +187,7 @@ autocomplete="current-password" required></label> <button>Sign in</button></form
         with connect(settings) as db:
             items = pending(db)
         body = "".join(proposal(item, csrf) for item in items) or "<p>No proposals await review.</p>"
-        return page("Incident review", "<p>All actions are simulated.</p>" + body)
+        return page("Incident review", "<p>Check the action mode before approving. Real restarts affect local ShopKart.</p>" + body)
 
     @app.get("/api/proposals")
     def proposals(request: Request) -> dict:

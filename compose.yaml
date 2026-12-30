@@ -8,6 +8,36 @@ x-evidence: &evidence
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
 services:
+  write-proxy:
+    <<: *evidence
+    profiles: [execution]
+    user: "0:0"
+    command: ["python", "-m", "uvicorn", "agent.executor.proxy:app", "--host", "0.0.0.0", "--no-access-log"]
+    environment:
+      EXECUTOR_ENABLED: ${EXECUTOR_ENABLED:-false}
+    networks: [writes]
+    volumes: ["/var/run/docker.sock:/var/run/docker.sock:ro"]
+  executor:
+    <<: *evidence
+    profiles: [execution]
+    command: ["python", "-m", "agent.executor.main"]
+    environment:
+      EXECUTOR_ENABLED: ${EXECUTOR_ENABLED:-false}
+      AGENT_DB_USER: agent_executor
+      AGENT_DB_PASSWORD: ${EXECUTOR_PASSWORD:-}
+    networks: [writes, socket, shop, execution-db, evidence]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      write-proxy: {condition: service_started}
+      socket-proxy: {condition: service_started}
+  unlock:
+    <<: *evidence
+    profiles: [tools]
+    entrypoint: ["python", "-m", "agent.executor.unlock"]
+    environment:
+      AGENT_DB_USER: agent_unlock
+      AGENT_DB_PASSWORD: ${UNLOCK_PASSWORD:-}
+    networks: [socket, execution-db]
   socket-proxy:
     <<: *evidence
     user: "0:0"
@@ -46,7 +76,7 @@ services:
   agent-db:
     image: postgres:16-alpine
     mem_limit: 256m
-    networks: [default, reviewer]
+    networks: [default, reviewer, execution-db]
     environment:
       POSTGRES_DB: agent
       POSTGRES_PASSWORD: ${AGENT_ADMIN_PASSWORD:?Set admin password}
@@ -63,6 +93,8 @@ services:
     build: .
     command: ["sh", "-ec", "alembic upgrade head && python -m agent.worker.setup"]
     environment:
+      EXECUTOR_PASSWORD: ${EXECUTOR_PASSWORD:-}
+      UNLOCK_PASSWORD: ${UNLOCK_PASSWORD:-}
       WORKER_PASSWORD: ${WORKER_PASSWORD:?Run scripts/setup.ps1}
       REVIEWER_PASSWORD: ${REVIEWER_PASSWORD:?Run scripts/setup.ps1}
       AGENT_DB_PASSWORD: ${AGENT_ADMIN_PASSWORD}
@@ -77,6 +109,7 @@ services:
     read_only: true
     mem_limit: 384m
     environment:
+      EXECUTOR_ENABLED: ${EXECUTOR_ENABLED:-false}
       AGENT_DB_USER: agent_worker
       MCP_ENABLED: ${SHOP_READ_PASSWORD:+1}
       MODEL_PROVIDER: ${MODEL_PROVIDER:-disabled}
@@ -151,6 +184,8 @@ services:
       - -ec
       - |
         python -m pytest integration_tests/migration_check.py -q -o cache_dir=/tmp/pytest-cache
+        export EXECUTOR_PASSWORD="$$(python -c 'import secrets; print(secrets.token_hex(32))')"
+        export UNLOCK_PASSWORD="$$(python -c 'import secrets; print(secrets.token_hex(32))')"
         alembic upgrade head
         alembic check
         python -m agent.worker.setup
@@ -178,6 +213,8 @@ volumes:
   data:
 networks:
   reviewer:
+  writes: {internal: true}
+  execution-db: {internal: true}
   socket: {internal: true}
   evidence: {internal: true}
   outbound: {}

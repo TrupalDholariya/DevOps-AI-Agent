@@ -10,6 +10,7 @@ Source = Literal["page", "api", "cli"]
 def display(service: str, state: dict) -> dict:
     """Use the bounded evidence already collected and redacted by the worker."""
     risk = {
+        "real_restart": "REAL Docker start or restart. In-flight requests may be interrupted.",
         "simulate_restart": "A real restart could interrupt in-flight requests and briefly reduce availability.",
         "simulate_rollback": "A real rollback could interrupt requests and restore older application behavior.",
     }
@@ -28,7 +29,7 @@ def pending(db: DB) -> list[dict]:
         WHERE j.status IN ('running','waiting_approval') AND j.revision=j.proposal_version
           AND j.executed_version IS NULL AND j.proposal_expires_at>clock_timestamp()
           AND j.proposal_display IS NOT NULL
-          AND j.proposal_action IN ('simulate_restart','simulate_rollback')
+          AND j.proposal_action IN ('simulate_restart','simulate_rollback','real_restart')
           AND NOT EXISTS (SELECT FROM approvals a WHERE a.incident_id=j.incident_id
                           AND a.revision=j.revision)
         ORDER BY j.incident_id
@@ -67,21 +68,16 @@ def authorized(job: dict, state: dict) -> bool:
         and job["decision_proposal_id"] == job["proposal_id"] and job["consumed_at"] is None
         and job["proposal_version"] == job["revision"] == state["revision"]
         and job["incident_status"] == "open"
-        and state["proposal"] in ("simulate_restart", "simulate_rollback")
+        and state["proposal"] in ("simulate_restart", "simulate_rollback", "real_restart")
         and job["proposal_action"] == state["proposal"]
         and job["diagnosis_review"] == state.get("assessment")
         and job["proposal_display"] == display(job["service"], state)
     )
 
 
-def consume(db: DB, job: dict) -> bool:
-    # The caller holds the job lock. Use the database clock again after live I/O.
-    return bool(db.execute("""
-        WITH checked AS (SELECT clock_timestamp() AS at)
-        UPDATE approvals a SET consumed_at=checked.at
-        FROM jobs j, checked
-        WHERE j.incident_id=%s AND a.incident_id=j.incident_id
-          AND a.revision=j.revision AND a.proposal_id=%s
-          AND a.decision='approve' AND a.consumed_at IS NULL
-          AND checked.at<j.proposal_expires_at
-    """, (job["incident_id"], job["proposal_id"])).rowcount)
+def simulation_valid(db: DB, job: dict) -> bool:
+    # Simulation consumption is recorded by a database trigger on executed_version.
+    return db.execute("""
+        SELECT proposal_expires_at > clock_timestamp() AS valid FROM jobs
+        WHERE incident_id=%s
+    """, (job["incident_id"],)).fetchone()["valid"]

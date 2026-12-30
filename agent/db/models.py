@@ -53,7 +53,7 @@ class Job(Base):
     # Intake inserts jobs but cannot request the worker's review via RETURNING.
     __mapper_args__ = {"eager_defaults": False}
     __table_args__ = (
-        CheckConstraint("status IN ('pending','cancelled','running','waiting_approval',"
+        CheckConstraint("status IN ('pending','cancelled','running','waiting_approval','awaiting_executor',"
                         "'completed','escalated')"),
         Index("ix_jobs_claim", "status", "lease_until", "id"),
     )

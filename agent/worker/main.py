@@ -28,6 +28,9 @@ def run_graph(db: DB, checkpoints: DB, owner: Claim, settings: Settings,
     if not saved.next and saved.values.get("outcome") == "simulated_success":
         with locked(db, owner) as job:
             revisit = job["revision"] != saved.values["revision"] and job["incident_status"] == "open"
+    if not saved.next and saved.values.get("outcome") == "awaiting_executor":
+        with locked(db, owner) as job:
+            revisit = job["executed_version"] is None and job["incident_status"] == "resolved"
     if not saved.values or revisit:
         start = {"incident": owner.incident}
     elif saved.interrupts:

@@ -38,6 +38,23 @@ async def offline_state(source: str, args: dict) -> dict:
     return {"status": "failed"}
 
 
+@pytest.fixture
+def recovered_payment(monkeypatch):
+    """Positive, post-resolution observations for the existing payment lifecycle cases."""
+    from agent.workflow import recovery
+
+    async def read(source, args):
+        if source == "docker":
+            return {"status": "ok", "data": {"status": "running", "health": "healthy"}}
+        metric = args["metric"]
+        values = {"availability": ("", "1"), "traffic": ("/checkout", "9"),
+                  "error_rate": ("/checkout", "0")}
+        route, value = values[metric]
+        return {"status": "ok", "data": {metric: [{"route": route, "value": value}]}}
+
+    monkeypatch.setattr(recovery, "invoke", read)
+
+
 def role(name: str) -> Settings:
     return Settings(db_user="agent_" + name,
                     db_password=SecretStr(os.environ[name.upper() + "_PASSWORD"]))
@@ -328,13 +345,16 @@ def test_reassessment_cannot_transfer_approval_between_services(case, monkeypatc
 
     async def changed(source, args):
         result = await offline_state(source, args)
-        if "data" in result and args["service"] == "payment":
+        if source == "database":
+            return {"status": "ok", "data": {"health": [True, "on"]}}
+        if "data" in result and args["service"] in ("payment", "database"):
             result["data"].update(status="running", health="healthy")
         return result
 
     monkeypatch.setattr(mcp, "invoke", changed)
     monkeypatch.setattr(mcp, "plan", lambda _: [
-        ("docker", {"service": target, "kind": "status"}) for target in ("api", "payment")])
+        ("docker", {"service": target, "kind": "status"}) for target in ("api", "payment", "database")]
+        + [("database", {"check": "health"})])
     assert run_once(role("worker"), "reassess")
     revised = job(db, i)
     assert revised["diagnosis_review"]["target"] == "api"
@@ -345,6 +365,7 @@ def test_reassessment_cannot_transfer_approval_between_services(case, monkeypatc
 
 
 @pytest.mark.parametrize("outcome", ["unavailable", "healthy", "resolved"])
+@pytest.mark.usefixtures("recovered_payment")
 def test_live_check_cannot_execute_on_failed_read_or_recovery(case, monkeypatch, outcome):
     db, reviewer, i, key = case
     assert run_once(role("worker"), "publish")
@@ -505,25 +526,34 @@ def test_model_refresh_calls_mcp_and_checkpoints_new_citation(case: tuple, monke
     async def invoke(source: str, args: dict) -> dict:
         calls.append((source, args))
         result = await offline_state(source, args)
+        if source == "database":
+            return {"status": "ok", "data": {"health": [True, "on"]}}
+        if args.get("service") in ("database", "payment"):
+            return {"status": "ok", "data": {"status": "running", "health": "healthy"}}
         result["data"]["status"] = "running" if len(calls) == 1 else "exited"
         return result
 
     response = graph.Diagnosis(status="diagnosed", root_cause="Process exited",
                                target_service="api",
-                               evidence_for=["E2"], evidence_against=["E1"],
+                               evidence_for=["E5"], evidence_against=["E1"],
                                proposed_action="restart", reasoning_summary="New status")
     fake = graph.Fake(graph.Reply('{"refresh":["E1"]}'), graph.Reply(response.model_dump_json()))
     monkeypatch.setattr(graph, "Fake", lambda *_: fake)
     monkeypatch.setenv("MCP_ENABLED", "1")
-    monkeypatch.setattr(client, "plan", lambda _: [request])
+    db_state = ("docker", {"service": "database", "kind": "status"})
+    db_health = ("database", {"check": "health"})
+    payment = ("docker", {"service": "payment", "kind": "status"})
+    monkeypatch.setattr(client, "plan", lambda _: [request, db_state, payment, db_health])
     monkeypatch.setattr(client, "invoke", invoke)
     assert run_once(role("worker"), "refresh")
-    assert calls == [request, request]
+    assert calls == [request, db_health, db_state, payment, request]
     assert "exited" in fake.requests[1][1]
     config = {"configurable": {"thread_id": f"incident-{incident}"}}
     state = PostgresSaver(db).get(config)["channel_values"]
-    assert state["diagnosis"]["evidence_for"] == ["E2"]
-    assert state["evidence"][1]["data"]["status"] == "exited"
+    assert state["diagnosis"]["evidence_for"] == ["E5"]
+    assert state["evidence"][0]["data"]["status"] == "running"
+    assert state["evidence"][4]["arguments"] == request[1]
+    assert state["evidence"][4]["data"]["status"] == "exited"
     assert job(db, incident)["status"] == "waiting_approval"
 
 
@@ -611,6 +641,7 @@ def test_two_workers_and_expired_claim(case: tuple) -> None:
 
 
 @pytest.mark.parametrize("phase", ["before", "investigation", "waiting", "approved", "execution"])
+@pytest.mark.usefixtures("recovered_payment")
 def test_recovery(case: tuple, phase: str, monkeypatch: pytest.MonkeyPatch) -> None:
     db, review, i, key = case
     worker = role("worker")
@@ -759,6 +790,7 @@ def test_crash_between_interrupt_and_queue_update(case: tuple, monkeypatch: pyte
 
 
 
+@pytest.mark.usefixtures("recovered_payment")
 def test_old_approval_cannot_target_recurrence(case: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
     db, review, i, key = case
     worker = role("worker")
@@ -785,6 +817,7 @@ def test_old_approval_cannot_target_recurrence(case: tuple, monkeypatch: pytest.
 
 
 @pytest.mark.parametrize("event", ["approve", "reject", "resolved"])
+@pytest.mark.usefixtures("recovered_payment")
 def test_event_between_interrupt_and_wait(case: tuple, event: str,
                                           monkeypatch: pytest.MonkeyPatch) -> None:
     from agent.worker import main
@@ -912,3 +945,292 @@ def test_webhook_never_runs_graph(case: tuple, monkeypatch: pytest.MonkeyPatch) 
         assert after["revision"] > paused["revision"]
         assert after["status"] == "waiting_approval" and after["steps"] == paused["steps"]
         assert not calls
+
+
+@pytest.mark.parametrize("case", ["database_DatabaseConnectionFailure"], indirect=True)
+@pytest.mark.parametrize("scenario", [
+    "success", "before", "after", "timeout", "failed", "healthy", "version", "changed",
+    "expired", "tampered", "disabled", "used", "missing",
+])
+def test_executor_restart(case, monkeypatch, scenario):
+    from agent.executor import main, unlock
+
+    db, reviewer, incident, _ = case
+    monkeypatch.setenv("EXECUTOR_ENABLED", "true")
+    assert run_once(role("worker"), "publish")
+    row = job(db, incident)
+    assert row["proposal_action"] == "real_restart"
+    before = row["diagnosis_review"]["expected"]
+    assert before["service"] == "database"
+    with pytest.raises(InsufficientPrivilege):
+        db.execute("UPDATE approvals SET consumed_at=now()")
+    with pytest.raises(InsufficientPrivilege):
+        decide(db, incident, 1, "approve")
+    assert decide(reviewer, incident, 1, "approve")
+    assert run_once(role("worker"), "handoff")
+    assert job(db, incident)["status"] == "awaiting_executor"
+    live = before.copy()
+    calls = []
+    if scenario == "healthy":
+        live.update(status="running", health="healthy")
+    if scenario == "version":
+        live["image_id"] = "sha256:" + "f"*64
+    if scenario == "changed":
+        live["restarts"] = 4
+    if scenario == "expired":
+        db.execute("UPDATE jobs SET proposal_expires_at=now() WHERE incident_id=%s", (incident,))
+    if scenario == "tampered":
+        db.execute("UPDATE jobs SET proposal_display='{}' WHERE incident_id=%s", (incident,))
+
+    def dispatch(state):
+        if scenario == "before":
+            raise SystemExit
+        calls.append(state)
+        if scenario == "timeout":
+            raise TimeoutError
+        live.update(status="running", health="healthy", started_at="2026-01-01T00:00:00Z")
+        if scenario == "after":
+            raise SystemExit
+
+    monkeypatch.setattr(main, "inspect", lambda _: live.copy())
+    monkeypatch.setattr(main, "dispatch", dispatch)
+    monkeypatch.setattr(main, "verify", lambda *_: {"verified": scenario != "failed"})
+    with connect(role("executor")) as executor:
+        if scenario == "used":
+            executor.execute("UPDATE approvals SET consumed_at=now() WHERE incident_id=%s", (incident,))
+        if scenario == "missing":
+            admin = Settings(db_user="postgres", db_password=SecretStr(os.environ["TEST_OBSERVER_PASSWORD"]))
+            with connect(admin) as observer:
+                observer.execute("UPDATE approvals SET proposal_id=NULL WHERE incident_id=%s", (incident,))
+        if scenario == "disabled":
+            monkeypatch.delenv("EXECUTOR_ENABLED")
+            assert not main.run_once(executor)
+            assert not calls
+            monkeypatch.setenv("EXECUTOR_ENABLED", "true")
+        if scenario in ("before", "after"):
+            with pytest.raises(SystemExit):
+                main.run_once(executor)
+        assert main.run_once(executor)
+        assert not main.run_once(executor)
+        if scenario in ("before", "timeout"):
+            assert audit_events(incident, "execution_unclear")
+            assert executor.execute("SELECT phase FROM execution.runs WHERE incident_id=%s",
+                                    (incident,)).fetchone()["phase"] == "unclear"
+            if scenario == "timeout":
+                alert = "database_DatabaseConnectionFailure"
+                deliver(case[3], "resolved", alert)
+                key = token_hex(8)
+                deliver(key, alert=alert)
+                other = db.execute("SELECT incident_id FROM alerts WHERE fingerprint=%s",
+                                   (key,)).fetchone()["incident_id"]
+                assert run_once(role("worker"), "second")
+                assert decide(reviewer, other, 1, "approve")
+                assert run_once(role("worker"), "second")
+                assert main.run_once(executor)
+                assert job(db, other)["outcome"] == "service_locked"
+                deliver(key, "resolved", alert)
+            monkeypatch.setattr(unlock, "inspect", lambda _: live.copy())
+            monkeypatch.setattr("builtins.input", lambda _: f"RELEASE {incident}")
+            with connect(role("unlock")) as operator:
+                unlock.release(operator, incident, "test-human")
+            assert audit_events(incident, "execution_released")[0]["details"]["actor"] == "test-human"
+            assert not main.run_once(executor)
+    assert len(calls) == int(scenario in ("success", "after", "failed", "timeout", "disabled"))
+    assert len(audit_events(incident, "execution_intent")) == int(bool(calls) or scenario == "before")
+    expected = "completed" if scenario in ("success", "after", "disabled") else "escalated"
+    assert job(db, incident)["status"] == expected
+    assert not audit_events(incident, "simulated_execution")
+
+
+def test_real_rollback_escalates(case, monkeypatch):
+    db, reviewer, incident, _ = case
+    monkeypatch.setenv("EXECUTOR_ENABLED", "true")
+    response = graph.Diagnosis(status="diagnosed", root_cause="Simulated release",
+                               evidence_for=["E1"], evidence_against=[], proposed_action="rollback",
+                               target_service="payment", reasoning_summary="Offline simulation")
+    fake = graph.Fake(graph.Reply(response.model_dump_json()))
+    monkeypatch.setattr(graph, "Fake", lambda *_: fake)
+    assert run_once(role("worker"), "rollback")
+    row = job(db, incident)
+    assert row["status"] == "escalated"
+    assert "deployment history" in row["diagnosis_review"]["reason"]
+    assert row["proposal_version"] is None
+    assert audit_events(incident, "rollback_deferred")
+
+
+@pytest.mark.parametrize("case", ["database_DatabaseConnectionFailure"], indirect=True)
+@pytest.mark.parametrize("signal", ["healthy", "missing", "unreachable", "down", "stopped", "timeout",
+                                    "after_handoff", "missing_after_handoff"])
+def test_database_resolution_requires_positive_evidence(case, monkeypatch, signal):
+    from agent.workflow import recovery
+
+    db, reviewer, incident, key = case
+    monkeypatch.setenv("EXECUTOR_ENABLED", "true")
+    assert run_once(role("worker"), "publish")
+    assert decide(reviewer, incident, 1, "approve")
+    if signal.endswith("handoff"):
+        assert run_once(role("worker"), "handoff")
+        assert job(db, incident)["status"] == "awaiting_executor"
+    deliver(key, "resolved", "database_DatabaseConnectionFailure")
+
+    async def read(source, args):
+        if source == "docker":
+            data = {"status": "exited" if signal == "stopped" else "running", "health": "healthy"}
+        elif source == "database":
+            data = {"reachable": False} if signal == "unreachable" else {"health": [True, "on"]}
+        else:
+            metric = args["metric"]
+            if signal == "timeout":
+                raise TimeoutError
+            value = "0" if signal == "down" and metric == "availability" else "1"
+            data = {metric: [] if signal.startswith("missing") and metric == "database_up"
+                    else [{"route": "", "value": value}]}
+        return {"status": "ok", "data": data}
+
+    monkeypatch.setattr(recovery, "invoke", read)
+    assert run_once(role("worker"), "resolution")
+    row = job(db, incident)
+    assert row["executed_version"] is None
+    assert (row["status"], row["outcome"]) == (
+        ("completed", "self_resolved") if signal in ("healthy", "after_handoff") else ("escalated", "resolution_unconfirmed"))
+    assert not audit_events(incident, "execution_intent")
+
+
+@pytest.mark.parametrize("case", ["database_DatabaseConnectionFailure"], indirect=True)
+def test_replay_143_144_database_first_then_api_symptoms(case, monkeypatch):
+    db, reviewer, database_id, _ = case
+    monkeypatch.setenv("EXECUTOR_ENABLED", "true")
+
+    async def read(source, args):
+        if source == "database":
+            return {"status": "ok", "data": {"reachable": False}}
+        reply = await offline_state(source, args)
+        if source == "docker" and args["kind"] == "status" and args["service"] == "api":
+            reply["data"].update(status="running", health="unhealthy", container_id="a"*64)
+        return reply
+
+    monkeypatch.setattr(mcp, "invoke", read)
+    assert run_once(role("worker"), "database")
+    assert job(db, database_id)["diagnosis_review"]["target"] == "database"
+    keys = []
+    for fixture in ("latency_HighLatency", "bad-release_HighErrorRate"):
+        key = token_hex(8)
+        keys.append((key, fixture))
+        path = Path(f"monitoring/tests/fixtures/alertmanager/{fixture}_firing.json")
+        body = json.loads(path.read_text())
+        body["alerts"][0].update(fingerprint=key)
+        body["alerts"][0]["labels"]["route"] = "/products"
+        engine = database(Settings())
+        try:
+            store(engine, Notification.model_validate_json(json.dumps(body)))
+        finally:
+            engine.dispose()
+    assert run_once(role("worker"), "api")
+    api = db.execute("SELECT incident_id FROM alerts WHERE fingerprint=%s", (key,)).fetchone()["incident_id"]
+    row = job(db, api)
+    assert row["revision"] == 2 and row["status"] == "escalated"
+    assert row["diagnosis_review"]["model"]["target_service"] == "api"
+    assert "database" in row["diagnosis_review"]["reason"]
+    assert row["proposal_version"] is None and not decide(reviewer, api, 2, "approve")
+    assert not audit_events(api, "execution_intent")
+    assert decide(reviewer, database_id, 1, "approve")
+    assert run_once(role("worker"), "handoff")
+    assert job(db, database_id)["status"] == "awaiting_executor"
+    from agent.executor import main
+    expected = job(db, database_id)["diagnosis_review"]["expected"]
+    calls = []
+    monkeypatch.setattr(main, "inspect", lambda _: expected if not calls else dict(
+        expected, started_at="2026-12-30T09:00:15Z", status="running", health="healthy"))
+    monkeypatch.setattr(main, "dispatch", lambda before: calls.append(before["service"]))
+    monkeypatch.setattr(main, "verify", lambda *_: {"verified": True})
+    with connect(role("executor")) as executor:
+        assert main.run_once(executor)
+    assert calls == ["database"] and job(db, database_id)["outcome"] == "verified"
+    for key, fixture in keys:
+        deliver(key, "resolved", fixture)
+
+
+def test_audit_trigger_keeps_all_timestamp_digits(case):
+    _, _, incident, _ = case
+    settings = Settings(db_user="postgres", db_password=SecretStr(os.environ["TEST_OBSERVER_PASSWORD"]))
+    with connect(settings) as observer, observer.transaction(force_rollback=True):
+        observer.execute("CREATE TEMP TABLE test_decisions AS SELECT * FROM approvals WITH NO DATA")
+        observer.execute("""CREATE TRIGGER audit_test AFTER INSERT ON test_decisions
+                            FOR EACH ROW EXECUTE FUNCTION public.audit_approval()""")
+        for revision, micros in enumerate((0, 100000, 120000, 123000, 123400, 123450, 123456), 1):
+            stamp = datetime(2026, 12, 30, 8, 38, 8, micros, tzinfo=timezone.utc)
+            observer.execute("""INSERT INTO test_decisions(incident_id, revision, created_at, source)
+                                VALUES (%s,%s,%s,%s)""", (incident, revision, stamp, ("page", "cli", "api")[revision%3]))
+            value = observer.execute("""SELECT details->>'decided_at' AS stamp FROM audit_events
+                WHERE incident_id=%s AND event_type='approval_decided' ORDER BY id DESC LIMIT 1""",
+                                     (incident,)).fetchone()["stamp"]
+            assert value == stamp.isoformat(timespec="microseconds")
+            assert datetime.fromisoformat(value) == stamp
+
+
+@pytest.mark.parametrize("case", ["latency_HighLatency"], indirect=True)
+@pytest.mark.parametrize("failure", ["stopped", "unknown", "unreachable", "reserved", "changed"])
+def test_executor_blocks_dependency_loss_after_approval(case, monkeypatch, failure):
+    from agent.executor import main
+    db, reviewer, incident, _ = case
+    monkeypatch.setenv("EXECUTOR_ENABLED", "true")
+
+    async def read(source, args):
+        if source == "database":
+            return {"status": "ok", "data": {"health": [True, "on"]}} if args["check"] == "health" else {
+                "status": "failed"}
+        reply = await offline_state(source, args)
+        if "data" in reply and args["service"] == "database":
+            reply["data"].update(status="running", health="healthy")
+        return reply
+
+    monkeypatch.setattr(mcp, "invoke", read)
+    assert run_once(role("worker"), "publish")
+    assert decide(reviewer, incident, 1, "approve")
+    assert run_once(role("worker"), "handoff")
+    expected = job(db, incident)["diagnosis_review"]["expected"]
+    assert expected["service"] == "api"
+    checks = []
+
+    def inspect(name):
+        if name == "api":
+            return expected
+        checks.append(name)
+        if failure == "unknown":
+            raise TimeoutError()
+        status = "exited" if failure == "stopped" else "running"
+        return dict(expected, service=name, status=status, health="healthy", started_at=str(len(checks)))
+
+    async def connectivity():
+        return failure != "unreachable"
+
+    monkeypatch.setattr(main, "inspect", inspect)
+    monkeypatch.setattr(main, "database_available", connectivity)
+    monkeypatch.setattr(main, "dispatch", lambda _: pytest.fail("Unsafe restart"))
+    with connect(role("executor")) as executor:
+        if failure == "reserved":
+            # A different service owns the database throughout verification.
+            key = token_hex(8)
+            deliver(key, alert="database_DatabaseConnectionFailure")
+            existing = executor.execute("SELECT incident_id AS id FROM alerts WHERE fingerprint=%s",
+                                        (key,)).fetchone()
+            with executor.transaction(force_rollback=True):
+                executor.execute("""INSERT INTO execution.runs
+                    (incident_id, revision, proposal_id, service, before_state, phase)
+                    VALUES (%s,1,'reserved','database','{}','verifying')""", (existing["id"],))
+                assert main.prepare(executor, incident) is None
+                assert executor.execute("SELECT outcome FROM jobs WHERE incident_id=%s",
+                                        (incident,)).fetchone()["outcome"] == "service_locked"
+            deliver(key, "resolved", "database_DatabaseConnectionFailure")
+            monkeypatch.setattr(main, "database_available", unavailable_database)
+        assert main.run_once(executor)
+    assert job(db, incident)["status"] == "escalated"
+    if failure == "changed":
+        assert job(db, incident)["outcome"] == "dependency_changed"
+    assert not audit_events(incident, "execution_intent")
+    assert db.execute("SELECT consumed_at FROM approvals WHERE incident_id=%s",
+                      (incident,)).fetchone()["consumed_at"] is None
+
+
+async def unavailable_database():
+    return False

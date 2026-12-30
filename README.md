@@ -395,3 +395,149 @@ investigations with MCP enabled, the model can also request a fresh sample
 with `{"refresh":["E3"]}`. The worker resolves each visible ID to its original
 approved read-only query, audits the call and appends a new evidence ID.
 Snapshot reads and refreshes share a four-call cap per diagnosis.
+
+## Milestone 9 restart demo
+
+Local ShopKart only. The default is simulation. The commands below opt in to
+real Docker writes in this PowerShell session. Use the existing local images
+and ShopKart environment from Milestone 2. The existing fake provider chooses
+a proposal from live evidence for this demo. No external model key is needed.
+The approval, Docker operation and recovery checks are real. Only approve
+the intended stopped database. Other incidents may also appear.
+
+### Safety correction after incidents 143 and 144
+
+The held-out diagnosis reference remains `55a2991`. This later policy change
+requires fresh running, healthy dependencies before an API restart. ShopKart
+API requires database, plus payment for checkout. Payment and database
+have no further dependencies. Database availability also requires a
+successful read-only connection to the expected database. Missing,
+contradictory or stale dependency evidence blocks the proposal. The executor
+checks independently and reserves the target and required services together.
+The API startup dependency is also checked at the write proxy. No automatic
+retargeting or reuse of an approval is allowed.
+
+A resolved Alertmanager notification records alert status only. Before any
+execution, the worker closes a job as self_resolved only when all its alerts
+are resolved and a new read-only check succeeds for the same revision.
+The service and required dependencies must be running and healthy. The
+reporter's Prometheus up sample must be 1 and at most six seconds old.
+A database incident also needs a successful read-only connection and an
+API shopkart_db_up sample of 1 no older than six seconds. Error or latency
+alerts need at least four requests for that route in 30 seconds, with error
+rate at most 10% or p95 latency at most two seconds respectively. Memory
+must be at most 80% for a memory alert. A restart alert needs fewer than
+three process changes in two minutes. ServiceDown needs the healthy
+container and reporting checks. Unknown symptoms, unavailable evidence
+or a check exceeding 20 seconds escalate as resolution_unconfirmed.
+These checks never replace the sustained post-action verification window.
+
+### Prepare
+
+From the repository root, stop the synthetic reviewer if it owns port 8002.
+Use the same terminal for setup and shutdown.
+
+```powershell
+docker compose -p devops-agent-review-demo -f compose.yaml -f compose.review-demo.yaml --profile approval-demo stop reviewer
+.\scripts\setup.ps1
+docker compose stop worker intake
+docker compose -f shopkart/compose.yaml up -d --wait
+.\scripts\evidence.ps1
+$env:MODEL_PROVIDER = 'fake'
+$env:EXECUTOR_ENABLED = 'true'
+docker compose --profile execution --profile evidence --profile review up -d --build --wait
+docker compose -f monitoring/compose.yaml -f monitoring/intake.yaml up -d
+docker compose --profile evidence --profile execution ps
+```
+
+Check that the executor, both proxies, worker and reviewer are running.
+If the database already contains a pending real approval or intent from a
+previous session, inspect it before enabling execution. Enabling resumes
+eligible work. Simulation decisions can never authorize real actions.
+
+### Generate read-only traffic
+
+In another PowerShell window run the following until verification finishes.
+A 503 is expected while the database is stopped. The loop creates no orders.
+
+```powershell
+while ($true) {
+    try { Invoke-RestMethod http://127.0.0.1:8001/products -TimeoutSec 3 | Out-Null }
+    catch { Write-Host 'Products unavailable' }
+    Start-Sleep -Seconds 1
+}
+```
+
+In the first terminal wait for a healthy baseline, then stop only ShopKart's database.
+
+```powershell
+docker compose -f shopkart/compose.yaml stop db
+```
+
+ShopKart readiness updates the database gauge. Allow time for the alert
+and evidence collection. Open [Incident review](http://127.0.0.1:8002),
+sign in with REVIEWER_WEB_CREDENTIAL from .env and refresh. Record the
+incident number. Verify **Service = database**, **Target = database**,
+**Proposed action = Real restart** and **DatabaseConnectionFailure** in
+the alert details. Match the container ID against
+`docker inspect --format '{{.Id}}' shopkart-local-db-1`. Approve only that
+proposal once. If an API restart is offered during the database outage,
+leave it unapproved and investigate. A stopped database uses Docker start, preserving its volume.
+
+```powershell
+$incident = [int](Read-Host 'Database incident number')
+docker compose run --rm review status $incident
+docker compose exec -T agent-db psql -U postgres -d agent -c "SELECT event_type,details FROM audit_events WHERE incident_id=$incident ORDER BY id"
+docker compose -f shopkart/compose.yaml ps
+```
+
+Repeat the status and audit reads until terminal. Expect one approval_decided,
+one execution_intent, execution_verifying and execution_verified. The job
+should show completed and verified. Alert resolution can change the current
+revision, so use audit history to confirm the original decision. Stop the
+traffic loop with Ctrl+C afterwards. An escalated job is not a pass.
+
+### Turn execution off
+
+```powershell
+$env:EXECUTOR_ENABLED = 'false'
+docker compose --profile evidence --profile execution stop write-proxy executor
+Remove-Item Env:MODEL_PROVIDER
+docker compose --profile evidence up -d --no-deps --force-recreate worker
+docker compose --profile evidence --profile execution ps -a executor write-proxy
+```
+
+Keep EXECUTOR_ENABLED false or absent in .env. Stopping midway does not
+cancel Docker work already accepted. If the database is still stopped,
+inspect the audit history and Docker state before manual recovery.
+
+### Release an unclear execution
+
+With agent-db and the read-only socket-proxy running, first establish that
+no Docker request remains in flight. Use the incident number from above.
+
+```powershell
+docker compose run --rm unlock $incident --actor $env:USERNAME
+```
+
+Use an actor name containing letters, digits, dots, underscores, @ or hyphens
+without spaces. The local operator supplies this name. The command prints the
+inspection, requires typing RELEASE followed by a space and the incident
+number, then checks again. It records the actor, authenticated database role
+and observed state. It cannot reach the write proxy. The job stays escalated.
+The previous approval cannot be reused.
+
+### Limits
+
+Only the local api, payment and db containers can be started or restarted.
+Docker socket proxies are trusted processes. The write proxy independently
+checks Compose identity and current state. Docker cannot atomically commit
+a start together with PostgreSQL. A changed start time on the same running
+container and image is evidence of a transition, not proof of who caused it.
+An ambiguous result locks that service until human release.
+
+Verification requires sustained health, safe GETs, fresh Prometheus scrapes
+and successful traffic over a 60-second window. Startup allowance is 30
+seconds. Unsupported routes, including checkout and payment POSTs, cannot
+be directly tested safely and cause escalation. No retry follows a failed fix.
+A later rollback milestone must begin with verified deployment history.

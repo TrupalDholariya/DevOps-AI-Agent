@@ -45,6 +45,8 @@ def claim(db: DB, worker: str, settings: Settings) -> Claim | None:
                     OR proposal_expires_at<=clock_timestamp() OR EXISTS (
                       SELECT FROM approvals a WHERE a.incident_id=j.incident_id
                         AND a.revision=j.proposal_version)))
+                  OR (status='awaiting_executor' AND executed_version IS NULL AND EXISTS (
+                      SELECT FROM incidents i WHERE i.id=j.incident_id AND i.status='resolved'))
                   OR (status='completed' AND outcome='simulated_success'
                       AND revision<>executed_version AND EXISTS (
                         SELECT FROM incidents i WHERE i.id=j.incident_id AND i.status='open')))
@@ -131,6 +133,9 @@ def release(db: DB, owner: Claim, outcome: str | None, version: int | None = Non
             status = "waiting_approval"
             if job["proposal_version"] != version:
                 raise ValueError("Missing published proposal")
+        elif outcome == "awaiting_executor":
+            status = "awaiting_executor"
+            audit(db, owner, "execution_requested", proposal_id=job["proposal_id"])
         else:
             status = "completed" if outcome in ("self_resolved", "simulated_success") else "escalated"
             audit(db, owner, "workflow_" + status, outcome=outcome)
@@ -139,4 +144,4 @@ def release(db: DB, owner: Claim, outcome: str | None, version: int | None = Non
               completed_at=CASE WHEN %s THEN now() END,
               claim_token=NULL, worker_id=NULL, lease_until=NULL
             WHERE incident_id=%s
-        """, (status, outcome, version, outcome is not None, owner.incident))
+        """, (status, outcome, version, status in ("completed", "escalated"), owner.incident))
