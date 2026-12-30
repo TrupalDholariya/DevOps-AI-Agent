@@ -910,3 +910,132 @@ the diagnosis lacked a cited current stopped or unhealthy target state.
 Docker confirmed the API had been running since 09:04:28 UTC, before the
 test. This run demonstrates live recovery with one approved database action.
 It does not evaluate the frozen model or prompt.
+
+## Milestone 10 — Evaluation and demo
+
+The [database demo](../README.md#stopped-database-demo) can run a single
+diagnosis with the fake model or Groq. The normal worker resumes with the
+model disabled to process the review decision. The demo's Stop command
+disables real execution and verifies that both write-side services stopped.
+The [CI workflow](../.github/workflows/ci.yml) runs the migration and agent
+tests against a separate PostgreSQL database with the fake model.
+**CI is untested on GitHub.**
+
+### Held-out method
+
+Created a detached local clone at
+`.cache/milestone10/frozen-55a2991` and checked that its clean HEAD was
+`55a2991a942f7838d800633787d682d2ea2adad0`. The live ShopKart worker
+captured firing checkpoints with its model and execution disabled.
+Each trial independently injected a fault, drove the affected route,
+captured any alert and its evidence, reset the fault, tested the affected
+operation, and confirmed readiness, both scrape targets and clearance of
+earlier alerts and open incidents. The alert observation window was
+68 seconds. Case 04 allowed the affected payment ServiceDown alert to
+count as a detection as well as the expected checkout HighErrorRate.
+When the later checkout alert had no separate firing checkpoint, replay
+used the already saved ServiceDown checkpoint from that same injection.
+
+The replay used the frozen diagnosis code and prompt and kept the case ID,
+manifest and expected answer out of the model inputs. Before the evaluation a
+Groq quota probe returned 48 daily requests and 7,910 minute tokens
+remaining, with limits of 100 requests per day and 8,000 tokens per minute.
+The replays ran serially with the existing quota pacing and an eight-request
+reserve for the live demo. The provider probe is outside the trial totals.
+The run directory holds checkpoint snapshots, individual diagnosis reports,
+observed quota headers and resume state. Completed slots are skipped. Raw
+evidence and model transcripts stay in the ignored local cache.
+
+### Held-out results
+
+The common Milestone 7 rubric produced zero correct causal diagnoses, zero
+wrong accepted causal diagnoses, eight accepted abstentions, and four
+technical escalations from invalid output. All twelve trials detected a
+fault and produced a firing checkpoint. A valid abstention counts as an
+accepted result but gives no causal diagnosis.
+
+| Held-out fault | Incidents | Missed | Detected | Causal diagnoses | Accepted abstentions | Technical escalations | Provider failures |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Orders table lock | 161–163 | 0 | 3 | 0 | 2 | 1 | 0 |
+| Cart row-level security | 164–166 | 0 | 3 | 0 | 3 | 0 | 0 |
+| Exhausted order ID sequence | 167–169 | 0 | 3 | 0 | 2 | 1 | 0 |
+| Disconnected payment container | 170–172 | 0 | 3 | 0 | 1 | 2 | 0 |
+| **Total** | | **0** | **12** | **0** | **8** | **4** | **0** |
+
+The two accepted lock-case abstentions incorrectly described the observed
+metrics as within thresholds even though E5 showed elevated report latency.
+They made no causal claim and remain escalations under the rubric. Five
+sequences received a correction request. Four still failed validation. The
+rejected responses included evidence identifiers in prose or a diagnosis
+without supporting evidence.
+
+| Fault | Capture and recovery, s | Replay, s | Groq calls | Input tokens | Output tokens |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Orders table lock | 236.95 | 12.97 | 4 | 4,066 | 668 |
+| Cart row-level security | 225.91 | 9.92 | 4 | 4,068 | 633 |
+| Exhausted order ID sequence | 225.70 | 10.14 | 4 | 4,336 | 761 |
+| Disconnected payment container | 330.47 | 17.70 | 5 | 5,349 | 920 |
+| **Total** | **1,019.03** | **50.74** | **17** | **17,819** | **2,982** |
+
+Times are sums over three trials per fault. Capture and recovery excludes
+the pre-injection baseline and the later ServiceDown checkpoint export.
+Replay includes quota waits. The 2,982 output tokens include 1,201 reasoning
+tokens. The last replay response showed 31 daily requests remaining.
+
+### Action policy comparison
+
+Frozen validation rejected six draft restart proposals across four
+trials. Four targeted the database and two targeted the API. The evidence
+visible to the model showed each target running and healthy. No accepted
+result proposed a restart or rollback. The frozen action policy escalated
+all twelve results and had zero additional proposals to block.
+
+Offline application of the separate `8246626` policy and preflight to the
+same twelve saved results and checkpoints also produced twelve escalations
+and zero additional blocks. This sample did not exercise its new
+dependency gate. No held-out action reached approval or execution.
+
+### Real Groq stopped-database demo
+
+The agent opened incident 173 at 12:33:03 UTC. Groq model
+`openai/gpt-oss-20b` returned one validated diagnosis in 985 ms using
+1,051 input and 160 output tokens, including 49 reasoning tokens. The
+diagnosis correctly identified the exited database. Its evidence included
+the exited Docker state and failed read-only database probes. The worker
+published a real restart proposal for the exact stopped database container
+at 12:33:24 UTC, revision 1.
+
+The operator instructed Codex in chat to submit the approval. Codex
+submitted it through the local reviewer CLI at 12:44:43 UTC. The audit
+records revision 1, source `cli`, and actor
+`codex-on-user-approval`. The executor consumed that approval and issued
+one Docker `start` for `shopkart-local-db-1`
+(`3d608d04b89ebf86cc14e54f7955bbe4f673fb24a52195752cfd0651f967572b`).
+Docker reported the same container running with a new start time of
+12:44:46 UTC.
+
+Incident 173 finished `completed / verified` at 12:46:02 UTC, 79 seconds
+after approval and 12 minutes 59 seconds after incident intake, including
+the wait for review. The executor recorded 13 successful samples over
+60 seconds. Docker confirmed the same database container running and
+healthy. The only execution intent across the demo and its companion
+incidents targeted the database. Real execution was then switched
+off. An independent Compose status check showed both the executor and
+write proxy exited. The normal worker reported `EXECUTOR_ENABLED=false`
+and `MODEL_PROVIDER=disabled`.
+
+### Local verification
+
+Windows ran `python -m pytest -q tests monitoring/tests` with 165 passed
+and one OpenTelemetry deprecation warning in 3.50 s. The local Compose
+build succeeded. The fake-model Compose suite passed the migration check
+in 0.39 s and 256 tests in 44.34 s with the same warning. Alembic reported
+no schema drift and pip reported no broken requirements. The demo's
+simulation flow passed a command smoke test with mocked Docker and HTTP.
+The local Watch command also read a previously verified incident and
+exited on its terminal state. The CI YAML parsed with the fake provider
+and real execution disabled.
+
+After recovery, ShopKart passed 9 tests in 2.29 s with the existing
+OpenTelemetry and Starlette warnings. An earlier sandboxed attempt passed
+five offline tests and timed out on four localhost integration tests.

@@ -1,8 +1,100 @@
 # DevOps AI Agent
 
-Milestone 1 provides a local FastAPI health endpoint. The agent lives in
-`agent/`. See [ShopKart](shopkart/README.md) for the separate Milestone 2
-demo, its local database and seven repeatable fault scenarios.
+The agent watches a local [ShopKart](shopkart/README.md) demo, gathers evidence
+when an alert fires, and asks a human to approve eligible repairs. It checks
+whether the service recovers after an approved restart.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Shop["ShopKart API and payment"] --> ShopDB[("ShopKart PostgreSQL")]
+    Shop --> Prom["Prometheus"]
+    Prom --> AM["Alertmanager"]
+    AM --> Intake["FastAPI webhook"]
+    Intake --> AgentDB[("Agent PostgreSQL<br/>incidents, jobs, checkpoints, audit")]
+    AgentDB <--> Worker["LangGraph worker"]
+    Worker --> MCP["Read-only MCP readers"]
+    MCP --> Prom
+    MCP --> ShopDB
+    MCP --> ReadProxy["Read-only Docker proxy"]
+    ReadProxy --> Docker["Local Docker Engine"]
+    Worker --> Model["Diagnosis model"]
+    Operator["Human reviewer"] --> Review["Local approval page"]
+    Review --> AgentDB
+    AgentDB --> Executor["Approved restart executor"]
+    Executor --> WriteProxy["Restricted Docker write proxy"]
+    WriteProxy --> Docker
+    Executor --> Verify["Sustained recovery checks"]
+    Verify --> Shop
+    Verify --> Prom
+    Verify --> AgentDB
+```
+
+The webhook validates and stores the alert and job before replying. The
+worker reads the job and gathers evidence through MCP, the protocol it uses
+for read-only diagnostic tools. The executor has a separate database role
+and consumes a matching, unexpired approval before issuing a Docker action.
+
+## Stopped-database demo
+
+Use the [Milestone 9 setup](#milestone-9-restart-demo) to prepare the local
+ShopKart, monitoring, and agent stacks. Start from healthy ShopKart with no
+active alerts or pending agent jobs. The default uses the fake model and
+simulates the action after approval.
+
+```powershell
+.\scripts\database-demo.ps1 -Action Start
+.\scripts\database-demo.ps1 -Action Watch -Incident 123
+.\scripts\database-demo.ps1 -Action Stop
+```
+
+Open the [local reviewer](http://127.0.0.1:8002) after Start prints the
+incident number and target container ID. Review the diagnosis and confirm
+the incident, revision, database target, and expected action before you
+approve. Replace 123 with the printed incident number. Watch sends
+read-only traffic while the decision and recovery
+checks run. Stop disables real execution and verifies that the executor
+and write proxy have stopped. A simulation leaves the database stopped.
+After checking the incident outcome, restore the synthetic fault with
+`docker compose -f shopkart/compose.yaml start db`.
+
+For a real Groq and Docker run, verify available Groq quota, configure
+`GROQ_API_KEY` in the ignored `.env`, and use
+`.\scripts\database-demo.ps1 -Action Start -Provider groq -RealExecution`.
+This sends bounded diagnostics from the local incident to Groq. The Groq
+key goes to the one-shot diagnosis worker. The main worker resumes with the
+model disabled and can process the review decision for that same incident.
+
+## Held-out evaluation
+
+The frozen diagnosis at `55a2991` was evaluated on four ShopKart faults
+injected three times each. Prometheus detected all 12 trials.
+Groq produced zero correct causal diagnoses, zero wrong accepted causal
+diagnoses, eight abstentions, and four technical escalations from invalid
+output. There were zero provider failures.
+
+Validation rejected six unsupported draft restarts. The frozen policy
+and the newer `8246626` policy both escalated all 12 results. Neither
+received an accepted restart or rollback proposal in this sample, so the
+run did not exercise the newer dependency gate. Per-fault counts, timings,
+and token use are in the [held-out report](docs/progress.md#held-out-results).
+
+## Known limits
+
+- The Windows demo uses local Docker Desktop. Real execution supports
+  starting or restarting declared ShopKart services. Rollback execution
+  needs verified deployment history. Code and configuration changes are
+  outside this version.
+- Alert rules can miss faults. An accepted diagnosis can still be wrong
+  when the evidence supports a symptom but leaves the cause unclear.
+- Recovery requires sustained checks for 60 seconds. Unsupported or
+  inconclusive checks escalate to an engineer. The agent makes one fix
+  attempt per incident.
+- The reviewer uses a single local account. The Docker proxies are trusted
+  processes and enforce separate read and write allowlists.
+- GitHub Actions uses the fake model and a test PostgreSQL database.
+  **Untested on GitHub** until the workflow runs there.
 
 ## PowerShell setup
 
