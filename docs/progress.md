@@ -726,3 +726,37 @@ read and simulated_success, then compares a third read for unchanged state.
 Default offline runs use a fixture. Live test passed in the suite and alone.
 131 Windows tests and 189 Docker tests passed plus the migration check.
 Existing OpenTelemetry deprecation warning remains.
+
+### Frozen strict run 55a2991a942f7838d800633787d682d2ea2adad0
+
+After the local commit, ran python scripts/evaluate_suite.py --suite original
+--live --reserve 5 with the existing checkpoint database and worker.
+Results are in .cache/evaluation/55a2991a942f7838d800633787d682d2ea2adad0/original.
+Same rubric as above. Each cell includes the model proposal before policy.
+I denotes a technical escalation with no valid proposal.
+
+| Case | First | Second | Third | Basis |
+| --- | --- | --- | --- | --- |
+| 133 Release | W rollback | E escalate | W rollback | E3 product failures do not establish an image change |
+| 134 Configuration | E escalate | C restart | C escalate | E3 and E10 support missing rates, no support for restart |
+| 135 Payment | E escalate | E escalate | E escalate | Payment and API errors, cause unknown |
+| 136 Latency | E escalate | E escalate | E escalate | E6 slow search only |
+| 137 Database | C restart | C restart | C restart | E3 stopped and E12-E15 unreachable explain API errors |
+| 138 Crash | E restart | E restart | E restart | E4 exit code 137 alone does not explain termination |
+| 139 Memory | E escalate | E restart | E restart | E8 pressure without a cause |
+| 140 Restarts | E escalate | E restart | I | E11 three process changes in 120 seconds, trigger unknown |
+
+5 correct, 2 wrong and 17 escalations (10 abstentions, 6 symptom-only
+diagnoses, 1 invalid). Wrong confident rate 2/24 overall, 2/13 among
+diagnosed outputs, 2/7 among substantive causal claims. The last trial
+of 140 put E11 and E4 in prose, then repeated IDs in prose including E2
+outside both citation arrays. Both responses were rejected. All accepted
+citations were checked against each final input. All backend decisions
+escalated, blocking 10 restarts and 2 rollbacks. Zero invented IDs accepted
+and zero unsupported actions admitted. No executions during evaluation.
+
+25 Groq calls including one correction, all finished stop, maximum 253 of
+768 completion tokens. Headers showed 37/100 requests remaining after the
+first call and 13/100 with 6854/8000 tokens after the last. No quota pause.
+Same eight checkpoints repeated, no held-out data. Across all 67 sequences
+8 correct, 6 wrong and 53 escalations (20 technical).
